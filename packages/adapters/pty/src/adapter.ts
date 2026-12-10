@@ -1012,6 +1012,7 @@ export class PtyAdapter implements AgentAdapter {
         outputTokens: c.outputTokens,
         ...(c.cacheReadTokens > 0 ? { cacheReadTokens: c.cacheReadTokens } : {}),
         ...(c.cacheWriteTokens > 0 ? { cacheWriteTokens: c.cacheWriteTokens } : {}),
+        ...(c.cacheWrite1hTokens > 0 ? { cacheWrite1hTokens: c.cacheWrite1hTokens } : {}),
         ...(max !== undefined ? { contextUsed: c.contextUsed, contextMax: max } : {}),
         ...(c.model !== undefined ? { model: c.model } : {}),
         source: 'reported',

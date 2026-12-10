@@ -160,7 +160,8 @@ export class ScriptedAdapter implements AgentAdapter {
   }
 
   /** Added to the usage a `reply` step reports, e.g. its cache counts (#355). */
-  replyUsage: { cacheReadTokens?: number; cacheWriteTokens?: number } = {};
+  replyUsage: { cacheReadTokens?: number; cacheWriteTokens?: number; cacheWrite1hTokens?: number } =
+    {};
 
   async #turn(s: FakeSession, input: string): Promise<void> {
     if (!this.#open.has(s)) return;

@@ -240,6 +240,7 @@ export function costLedgerProjection(table: PricingTable): Projection<CostLedger
               estimated = costOf(price, inputTokens, outputTokens, {
                 read: u.data.cacheReadTokens,
                 write: u.data.cacheWriteTokens,
+                write1h: u.data.cacheWrite1hTokens,
               });
               usd = estimated;
             } else unpriced = inputTokens + outputTokens;
