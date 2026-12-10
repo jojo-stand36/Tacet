@@ -439,4 +439,87 @@ describe('Mini-conductor with a real Claude Worker', () => {
     await daemon.stop();
     seeded.dispose();
   });
+
+  // Pins a vendor fact the policy relies on (#385, capability matrix): Claude Code's Glob drops a
+  // pattern's leading directories that repeat the end of its search path, so from a checkout named
+  // `wt385`, `wt385/secrets/*` lists `secrets/*`. Tacet matches the pattern Glob really runs.
+  it("matches a real Worker's Glob on the pattern it runs once repeated directories are dropped (#385)", {
+    timeout: 180_000,
+  }, async () => {
+    await daemon?.stop();
+    const home = join(root, 'home');
+    const seeded = new TempWorkspaces();
+    const create = seeded.create.bind(seeded);
+    const get = seeded.get.bind(seeded);
+    // Each checkout is a directory named `wt385`, so a pattern can repeat its name.
+    const nested = new Map<string, string>();
+    seeded.create = async (id: string) => {
+      const w = await create(id);
+      const path = join(w.path, 'wt385');
+      mkdirSync(join(path, 'secrets'), { recursive: true });
+      writeFileSync(join(path, 'secrets', 'key-385.txt'), 'needle\n');
+      mkdirSync(join(path, 'dir'));
+      writeFileSync(join(path, 'dir', 'plain-385.txt'), 'needle\n');
+      nested.set(w.id, path);
+      return { ...w, path };
+    };
+    seeded.get = async (id: string) => {
+      const w = await get(id);
+      const path = nested.get(id);
+      return w && path ? { ...w, path } : w;
+    };
+    const claude = new ClaudeSdkAdapter({
+      authRoute: 'api_key',
+      baseEnv: {
+        PATH: process.env.PATH,
+        HOME: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        ANTHROPIC_BASE_URL: api.url,
+        ANTHROPIC_API_KEY: 'placeholder-not-a-real-key',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      },
+      mcpConfigDir: join(root, 'run', 'mcp'),
+      fileToolsOnly: true,
+    });
+    daemon = new MiniConductor({
+      store,
+      config: {
+        tiers: { worker: { adapter: 'claude-sdk', model: 'claude-sonnet-5-5' } },
+        policies: [{ match: 'secrets/**', decision: 'deny', reason: 'keys stay local' }],
+      },
+      adapters: { 'claude-sdk': { adapter: claude, authRoute: 'api_key' } },
+      workspaces: seeded,
+      planner: new SingleStepPlanner(),
+      mcp: server,
+      lockPath: join(root, 'mini.lock'),
+      pollMs: 50,
+    });
+    await daemon.start();
+    const run = async (goal: string) => {
+      const id = daemon.submit({ goal, acceptanceCriteria: ['ok'] });
+      await expect
+        .poll(() => store.replay(tasksProjection).tasks[id]?.state, {
+          timeout: 90_000,
+          interval: 100,
+        })
+        .toMatch(/completed|failed/);
+      return `${id}/1`;
+    };
+    const decisions = (sub: string) =>
+      [
+        ...store.query({ taskId: sub, typePrefix: 'agent.approval.decision' }),
+        ...store.query({ taskId: sub, typePrefix: 'worker.approval' }),
+      ].map((e) => (e.envelope.data as { decision: string }).decision);
+    const toolResultText = () => api.requests.at(-1)?.raw ?? '';
+
+    // Glob drops `wt385/`: an innocent directory is listed through the repeated name...
+    const plain = await run('GLOB_TOOL . wt385/dir/*');
+    expect(decisions(plain)).toEqual(['allowed']);
+    expect(toolResultText()).toContain('plain-385.txt');
+    // ...so the same spelling of `secrets` is matched on `secrets` and refused.
+    expect(decisions(await run('GLOB_TOOL . wt385/secrets/*'))).toEqual(['refused']);
+    expect(toolResultText()).not.toContain('key-385.txt');
+    await daemon.stop();
+    seeded.dispose();
+  });
 });

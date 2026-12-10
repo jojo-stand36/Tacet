@@ -211,9 +211,11 @@ export type ToolDecision =
  * Claude Code that walks links would need a walk here; `daemon-claude.test.ts` fails if the
  * pinned binary starts to.
  *
- * Known gap (#385): Glob drops a relative pattern's leading directories that repeat the end of
- * its search path (`path: src`, `src/secret*` lists `src/secret*`), which is not matched here yet;
- * it lists names only, and a Read of what it finds is decided on its own path.
+ * Glob also drops a relative pattern's leading directories when they repeat the end of its search
+ * path and are not real directories there (`O7o`/`D7o`: from `src`, `src/secret*` lists
+ * `src/secret*`; from a checkout named `wt`, `wt/secrets/*` lists `secrets/*`). A search is matched
+ * on each such shorter pattern too, compared with the path as written and after symlinks, whether
+ * or not Glob drops it (#385).
  *
  * Checked when the request is decided, not when the tool runs: safe only while a Worker cannot
  * create a symlink or hard link between the two (no Bash, no link-making tool; #206). Revisit
