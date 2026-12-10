@@ -225,7 +225,14 @@ interface Session {
   costSoFar: number | undefined;
   /** The top-level model call in progress: prompt tokens and model from `message_start`. */
   call:
-    | { inputTokens: number; cacheRead: number; cacheWrite: number; model: string | undefined }
+    | {
+        inputTokens: number;
+        cacheRead: number;
+        cacheWrite: number;
+        /** Of `cacheWrite`, those written with a 1-hour lifetime (#371). */
+        cacheWrite1h: number;
+        model: string | undefined;
+      }
     | undefined;
   /** Context window of `contextMaxModel`, from `getContextUsage`. */
   contextMax: number | undefined;
@@ -880,6 +887,7 @@ export class ClaudeSdkAdapter implements AgentAdapter {
             inputTokens: u.input_tokens + cacheWrite + cacheRead,
             cacheRead,
             cacheWrite,
+            cacheWrite1h: oneHourWrites(u.cache_creation, cacheWrite),
             model: ev.message.model || s.model,
           };
         } else if (ev.type === 'message_delta' && s.call) {
@@ -939,6 +947,7 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       outputTokens,
       ...(call.cacheRead > 0 ? { cacheReadTokens: call.cacheRead } : {}),
       ...(call.cacheWrite > 0 ? { cacheWriteTokens: call.cacheWrite } : {}),
+      ...(call.cacheWrite1h > 0 ? { cacheWrite1hTokens: call.cacheWrite1h } : {}),
       ...this.#contextFields(s),
       ...(call.model ? { model: call.model } : {}),
       source: 'reported',
@@ -1004,6 +1013,19 @@ export class ClaudeSdkAdapter implements AgentAdapter {
 }
 
 /** Refuse the 1M window for models the SDK does not document it for. */
+/**
+ * Of a call's `cacheWrite` cache writes, those with a 1-hour lifetime: `usage.cache_creation`
+ * `{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` (`@anthropic-ai/sdk` 1.6.0
+ * `messages.d.ts`, #371). Never more than `cacheWrite`; 0 when the usage has no split.
+ */
+function oneHourWrites(
+  split: { ephemeral_1h_input_tokens?: number | null } | null | undefined,
+  cacheWrite: number,
+): number {
+  const h = split?.ephemeral_1h_input_tokens;
+  return typeof h === 'number' && Number.isFinite(h) ? Math.min(Math.max(h, 0), cacheWrite) : 0;
+}
+
 function check1m(model: string | undefined): void {
   if (!model || !CONTEXT_1M_MODELS.test(model)) {
     throw new ProfileRefusedError(

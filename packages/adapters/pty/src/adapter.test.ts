@@ -428,12 +428,12 @@ describe('PtyAdapter (fake claude)', () => {
         file,
         assistantLine(
           'm1',
-          { input: 2, created: 300, read: 5000, output: 1 },
+          { input: 2, created: 300, created1h: 200, read: 5000, output: 1 },
           { model: 'claude-opus-4-6', sessionId: f.sessionId },
         ) +
           assistantLine(
             'm1',
-            { input: 2, created: 300, read: 5000, output: 80 },
+            { input: 2, created: 300, created1h: 200, read: 5000, output: 80 },
             { model: 'claude-opus-4-6', sessionId: f.sessionId },
           ) +
           // A subagent's call is left out, as the claude-sdk adapter leaves it out.
@@ -448,6 +448,8 @@ describe('PtyAdapter (fake claude)', () => {
           // Of the input, read from and written to the cache (#355).
           cacheReadTokens: 5000,
           cacheWriteTokens: 300,
+          // Of the writes, those with a 1-hour lifetime (#371).
+          cacheWrite1hTokens: 200,
           contextUsed: 5382,
           // Opus 4.6 has 1M in Claude Code only when launched with [1m].
           contextMax: 1_000_000,

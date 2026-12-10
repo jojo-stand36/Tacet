@@ -82,6 +82,9 @@ export const Usage = z.object({
   cacheWriteTokens: TokenCount.optional().describe(
     'Of inputTokens, those written to a prompt cache (delta, #355)',
   ),
+  cacheWrite1hTokens: TokenCount.optional().describe(
+    'Of cacheWriteTokens, those written with a 1-hour cache lifetime (delta, #371); absent when the vendor does not split them',
+  ),
   contextUsed: TokenCount.optional().describe('Tokens currently in context (gauge)'),
   contextMax: TokenCount.optional().describe('Context window size (gauge)'),
   costUsd: Usd.optional().describe('Cost of this call in US dollars (delta)'),

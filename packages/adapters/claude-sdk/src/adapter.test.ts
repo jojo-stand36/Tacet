@@ -726,15 +726,21 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
     const { adapter, h, tap } = await session(stub, { model: 'requested-model' });
     const ev = (event: object, parent: string | null = null) =>
       stub.out.push({ type: 'stream_event', parent_tool_use_id: parent, event });
-    const start = (model: string) =>
+    const start = (model: string, split?: object) =>
       ev({
         type: 'message_start',
         message: {
           model,
-          usage: { input_tokens: 5, cache_read_input_tokens: 3, cache_creation_input_tokens: 2 },
+          usage: {
+            input_tokens: 5,
+            cache_read_input_tokens: 3,
+            cache_creation_input_tokens: 2,
+            ...(split ? { cache_creation: split } : {}),
+          },
         },
       });
-    start('served-model-a');
+    // The 5-minute / 1-hour split of the writes (#371); the second call has none.
+    start('served-model-a', { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 1 });
     ev({ type: 'message_delta', usage: { output_tokens: 4 } });
     // A subagent's call is not counted here (result.usage excludes subagents too).
     ev(
@@ -755,6 +761,8 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
         // Of the input, read from and written to the cache (#355).
         cacheReadTokens: 3,
         cacheWriteTokens: 2,
+        // Of the writes, those with a 1-hour lifetime (#371).
+        cacheWrite1hTokens: 1,
         contextUsed: 14,
         contextMax: 100,
         model: 'served-model-a',
