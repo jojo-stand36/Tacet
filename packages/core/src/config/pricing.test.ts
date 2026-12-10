@@ -114,10 +114,59 @@ describe('pricing: config (#35, owner decision: user layer only)', () => {
       expect(costOf(price, 1_000_000, 0, { read: 500_000, write: 500_000 })).toBeCloseTo(1.1, 10);
     });
 
+    it('take a 1-hour cache write rate (#371), also within long_context', () => {
+      const r = mergeConfig([
+        {
+          name: 'user',
+          origin: 'user',
+          data: {
+            pricing: {
+              m: {
+                input_per_mtok: 2,
+                output_per_mtok: 10,
+                cache_write_per_mtok: 2.5,
+                cache_write_1h_per_mtok: 4,
+                long_context: {
+                  above_input_tokens: 1_000_000,
+                  input_per_mtok: 4,
+                  output_per_mtok: 15,
+                  cache_write_1h_per_mtok: 8,
+                },
+              },
+            },
+          },
+        },
+      ]);
+      expect(r.errors).toEqual([]);
+      const price = priceFor('m', pricingTable(r.config.pricing));
+      if (!price) throw new Error('no price');
+      expect(price.cacheWrite1hPerMTok).toBe(4);
+      expect(price.longContext?.cacheWrite1hPerMTok).toBe(8);
+      // 1M input, all written: 400k for an hour at 4, the rest at 2.5.
+      expect(costOf(price, 1_000_000, 0, { write: 1_000_000, write1h: 400_000 })).toBeCloseTo(
+        1.6 + 1.5,
+        10,
+      );
+      // Above the tier: its own 1-hour rate, and its input rate for the other writes.
+      expect(costOf(price, 2_000_000, 0, { write: 2_000_000, write1h: 1_000_000 })).toBeCloseTo(
+        8 + 4,
+        10,
+      );
+      // Without a 1-hour rate a 1-hour write is charged at the write rate.
+      const plain = priceFor('cached', table);
+      if (!plain) throw new Error('no price');
+      expect(plain.cacheWrite1hPerMTok).toBeUndefined();
+      expect(costOf(plain, 1_000_000, 0, { write: 1_000_000, write1h: 1_000_000 })).toBeCloseTo(
+        2.5,
+        10,
+      );
+    });
+
     it('refuse a negative rate or an unknown key', () => {
       for (const entry of [
         { input_per_mtok: 1, output_per_mtok: 1, cache_read_per_mtok: -1 },
         { input_per_mtok: 1, output_per_mtok: 1, cache_per_mtok: 1 },
+        { input_per_mtok: 1, output_per_mtok: 1, cache_write_1h_per_mtok: -1 },
         {
           input_per_mtok: 1,
           output_per_mtok: 1,

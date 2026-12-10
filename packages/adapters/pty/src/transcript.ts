@@ -34,6 +34,11 @@ export interface TranscriptCall {
   /** Of `inputTokens`, those read from and written to the prompt cache (#355). */
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /**
+   * Of `cacheWriteTokens`, those written with a 1-hour lifetime (#371), from `usage.cache_creation`
+   * where the line has it; 0 otherwise.
+   */
+  cacheWrite1hTokens: number;
   /** The call's whole input plus output so far: the conversation's context after it. */
   contextUsed: number;
   model: string | undefined;
@@ -139,6 +144,7 @@ interface Reported {
   output: number;
   read: number;
   write: number;
+  write1h: number;
 }
 
 /**
@@ -268,26 +274,26 @@ export class TranscriptReader {
       const output = Math.max(p.output, before?.output ?? 0);
       const read = Math.max(p.read, before?.read ?? 0);
       const write = Math.max(p.write, before?.write ?? 0);
+      const write1h = Math.max(p.write1h, before?.write1h ?? 0);
       if (before && input === before.input && output === before.output) continue;
       this.#reported.delete(p.id);
-      this.#reported.set(p.id, { input, output, read, write });
+      this.#reported.set(p.id, { input, output, read, write, write1h });
       if (this.#reported.size > MAX_CALLS) {
         const oldest = this.#reported.keys().next().value;
         if (oldest !== undefined) this.#reported.delete(oldest);
       }
       // A subagent's calls are left out, as the claude-sdk adapter leaves them out.
       if (p.sidechain) continue;
+      const inputDelta = input - (before?.input ?? 0);
+      // Never more cache than the input this delta adds, nor more 1-hour writes than writes.
+      const readDelta = Math.min(read - (before?.read ?? 0), inputDelta);
+      const writeDelta = Math.min(write - (before?.write ?? 0), inputDelta - readDelta);
       out.push({
-        inputTokens: input - (before?.input ?? 0),
+        inputTokens: inputDelta,
         outputTokens: output - (before?.output ?? 0),
-        // Never more cache than the input this delta adds.
-        cacheReadTokens: Math.min(read - (before?.read ?? 0), input - (before?.input ?? 0)),
-        cacheWriteTokens: Math.min(
-          write - (before?.write ?? 0),
-          input -
-            (before?.input ?? 0) -
-            Math.min(read - (before?.read ?? 0), input - (before?.input ?? 0)),
-        ),
+        cacheReadTokens: readDelta,
+        cacheWriteTokens: writeDelta,
+        cacheWrite1hTokens: Math.min(write1h - (before?.write1h ?? 0), writeDelta),
         contextUsed: input + output,
         model: p.model,
       });
@@ -310,6 +316,8 @@ interface Parsed {
   output: number;
   read: number;
   write: number;
+  /** Of `write`, with a 1-hour lifetime. */
+  write1h: number;
   model: string | undefined;
   sidechain: boolean;
 }
@@ -334,6 +342,13 @@ function parseCall(line: string): Parsed | undefined {
   if (typeof m.id !== 'string' || m.id === '') return undefined;
   if (typeof m.usage !== 'object' || m.usage === null) return undefined;
   const u = m.usage as Record<string, unknown>;
+  const write = count(u.cache_creation_input_tokens);
+  // `cache_creation` `{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`: the API's usage
+  // object as the transcript records it (#371).
+  const split =
+    typeof u.cache_creation === 'object' && u.cache_creation !== null
+      ? (u.cache_creation as Record<string, unknown>)
+      : {};
   return {
     id: m.id,
     input:
@@ -342,7 +357,8 @@ function parseCall(line: string): Parsed | undefined {
       count(u.cache_read_input_tokens),
     output: count(u.output_tokens),
     read: count(u.cache_read_input_tokens),
-    write: count(u.cache_creation_input_tokens),
+    write,
+    write1h: Math.min(count(split.ephemeral_1h_input_tokens), write),
     model: typeof m.model === 'string' && m.model !== '' ? m.model : undefined,
     sidechain: o.isSidechain === true,
   };

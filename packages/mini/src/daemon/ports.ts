@@ -275,6 +275,8 @@ export interface PlanResult {
     /** Of `inputTokens`, read from and written to the prompt cache (#355). */
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    /** Of `cacheWriteTokens`, written with a 1-hour lifetime (#371). */
+    cacheWrite1hTokens?: number;
     costUsd?: number;
     model?: string;
   };
