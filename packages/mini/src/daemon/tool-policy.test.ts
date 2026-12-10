@@ -566,6 +566,28 @@ describe('decideToolRequest: unattended Worker tool policy (#200)', () => {
       symlinkSync(join(wt, 'gone'), join(wt, 'dangling'));
       expect(ask('Glob', { pattern: 'dangling/*' }).allow).toBe(false);
     });
+
+    it("matches the pattern Glob runs when it drops directories that repeat its path's end (#385)", () => {
+      writeFileSync(join(wt, 'src', 'secret.ts'), 'x');
+      // Glob lists `secrets/*` for `wt/secrets/*` from the checkout `wt`, and `src/secret*` for
+      // `src/secret*` from `src`, when the repeated directories are not real ones there.
+      expect(verdict('secrets/**', 'Glob', { pattern: 'wt/secrets/*' })).toBe('deny');
+      expect(verdict('src/secret*', 'Glob', { pattern: 'src/secret*', path: 'src' })).toBe('deny');
+      expect(
+        verdict('src/secret*', 'Glob', { pattern: 'src/secret*', path: join(wt, 'src') }),
+      ).toBe('deny');
+      // More than one directory, and a path through a link compared after symlinks too.
+      mkdirSync(join(wt, 'a', 'b', 'x'), { recursive: true });
+      expect(verdict('a/b/x/**', 'Glob', { pattern: 'a/b/x/*', path: 'a/b' })).toBe('deny');
+      symlinkSync('src', join(wt, 'lnk'));
+      expect(verdict('src/secret*', 'Glob', { pattern: 'src/secret*', path: 'lnk' })).toBe('deny');
+      // A pattern that repeats nothing is decided as before.
+      expect(verdict('src/secret*', 'Glob', { pattern: 'lib/*', path: 'src' })).toBeUndefined();
+      expect(verdict('secrets/**', 'Glob', { pattern: 'src/*.ts' })).toBeUndefined();
+      // A dropped directory is checked like any other: one that leads out is refused.
+      symlinkSync(outside, join(wt, 'src', 'out'));
+      expect(ask('Glob', { pattern: 'src/out/*', path: 'src' }).allow).toBe(false);
+    });
   });
 
   it('refuses everything once the checkout is gone', () => {
