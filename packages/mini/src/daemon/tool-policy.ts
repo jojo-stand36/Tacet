@@ -199,17 +199,21 @@ export type ToolDecision =
  * Reasons never contain a path outside the worktree: they are recorded in `worker.*` events.
  *
  * Policies see a search (Glob, Grep) by where it starts, as written and after symlinks, with a
- * Glob pattern's literal directories. That is all it can read (#344): Claude Code's Grep and Glob
- * run ripgrep without `--follow` (and with `--no-config`), so they follow a symlink given as
- * their start but none they meet while walking, to a directory or a file; and Glob matches its
- * pattern case-sensitively (`--glob`) on names as walked, so on a case-sensitive file system
- * `LINK/*` reaches nothing through `link`, as `inside` finds no `LINK`. Verified in the Claude
- * Code 2.1.319 and 2.1.318 binaries and run with their own ripgrep 14.1.1
+ * Glob pattern's literal directories. No link below the start is followed (#344): Claude Code's
+ * Grep and Glob run ripgrep without `--follow` (and with `--no-config`), so they follow a symlink
+ * given as their start but none they meet while walking, to a directory or a file; and Glob
+ * matches its pattern case-sensitively (`--glob`) on names as walked, so on a case-sensitive file
+ * system `LINK/*` reaches nothing through `link`, as `inside` finds no `LINK`. Verified in the
+ * Claude Code 2.1.319 and 2.1.318 binaries and run with their own ripgrep 14.1.1
  * (docs/adapters/capability-matrix.md). So a link below the start (`dir/l2 -> ../secrets`,
  * searched from `dir`) needs no walk here. A link in a Glob pattern's literal directories is
  * matched on its target although Glob does not enter it either: more refusals, never fewer. A
  * Claude Code that walks links would need a walk here; `daemon-claude.test.ts` fails if the
  * pinned binary starts to.
+ *
+ * Known gap (#385): Glob drops a relative pattern's leading directories that repeat the end of
+ * its search path (`path: src`, `src/secret*` lists `src/secret*`), which is not matched here yet;
+ * it lists names only, and a Read of what it finds is decided on its own path.
  *
  * Checked when the request is decided, not when the tool runs: safe only while a Worker cannot
  * create a symlink or hard link between the two (no Bash, no link-making tool; #206). Revisit
