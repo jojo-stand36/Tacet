@@ -296,11 +296,15 @@ export type PricingConfig = Readonly<
     {
       input_per_mtok: number;
       output_per_mtok: number;
+      cache_read_per_mtok?: number | undefined;
+      cache_write_per_mtok?: number | undefined;
       long_context?:
         | {
             above_input_tokens: number;
             input_per_mtok: number;
             output_per_mtok: number;
+            cache_read_per_mtok?: number | undefined;
+            cache_write_per_mtok?: number | undefined;
           }
         | undefined;
     }
@@ -311,15 +315,27 @@ export type PricingConfig = Readonly<
 export function pricingTable(config: PricingConfig | undefined): PricingTable {
   const table: Record<string, ModelPrice> = { ...BUILTIN_PRICES };
   for (const [model, p] of Object.entries(config ?? {})) {
+    const lc = p.long_context;
     table[model.trim().toLowerCase()] = {
       inputPerMTok: p.input_per_mtok,
       outputPerMTok: p.output_per_mtok,
-      ...(p.long_context
+      // Cache rates only when given (#370): absent, `costOf` charges the cache at the input rate.
+      ...(p.cache_read_per_mtok !== undefined ? { cacheReadPerMTok: p.cache_read_per_mtok } : {}),
+      ...(p.cache_write_per_mtok !== undefined
+        ? { cacheWritePerMTok: p.cache_write_per_mtok }
+        : {}),
+      ...(lc
         ? {
             longContext: {
-              aboveInputTokens: p.long_context.above_input_tokens,
-              inputPerMTok: p.long_context.input_per_mtok,
-              outputPerMTok: p.long_context.output_per_mtok,
+              aboveInputTokens: lc.above_input_tokens,
+              inputPerMTok: lc.input_per_mtok,
+              outputPerMTok: lc.output_per_mtok,
+              ...(lc.cache_read_per_mtok !== undefined
+                ? { cacheReadPerMTok: lc.cache_read_per_mtok }
+                : {}),
+              ...(lc.cache_write_per_mtok !== undefined
+                ? { cacheWritePerMTok: lc.cache_write_per_mtok }
+                : {}),
             },
           }
         : {}),
