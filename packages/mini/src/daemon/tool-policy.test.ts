@@ -1,5 +1,6 @@
 import {
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -565,6 +566,56 @@ describe('decideToolRequest: unattended Worker tool policy (#200)', () => {
       // A pattern through a dangling link is refused before policies.
       symlinkSync(join(wt, 'gone'), join(wt, 'dangling'));
       expect(ask('Glob', { pattern: 'dangling/*' }).allow).toBe(false);
+    });
+
+    // Claude Code's Grep and Glob run ripgrep without `--follow`: a link they meet while walking
+    // is neither entered nor read (verified in the 2.1.319 binary; capability matrix, #344).
+    it('matches a search on its start, not on links below it, which the tools do not walk (#344)', () => {
+      mkdirSync(join(wt, 'dir'));
+      writeFileSync(join(wt, 'dir', 'a.txt'), 'plain');
+      symlinkSync('../secrets', join(wt, 'dir', 'l2'));
+      symlinkSync('../secrets/k', join(wt, 'dir', 'lf'));
+      // A link to a place no rule matches, and a cycle: nothing walks either.
+      symlinkSync('../src', join(wt, 'dir', 'ok'));
+      symlinkSync('..', join(wt, 'dir', 'up'));
+      for (const [tool, input] of [
+        ['Grep', { pattern: 'key', path: 'dir' }],
+        ['Grep', { pattern: 'key', path: join(wt, 'dir') }],
+        ['Glob', { pattern: '**/*', path: 'dir' }],
+        ['Glob', { pattern: 'dir/**/*' }],
+      ] as const) {
+        expect(ask(tool, input)).toMatchObject({ allow: true, roots: ['dir'] });
+        expect(verdict('secrets/**', tool, input)).toBeUndefined();
+      }
+      // Started at the link, or through it, a search is matched on the target.
+      expect(verdict('secrets/**', 'Grep', { pattern: 'key', path: 'dir/l2' })).toBe('deny');
+      expect(verdict('secrets/**', 'Grep', { pattern: 'key', path: 'dir/lf' })).toBe('deny');
+      expect(verdict('secrets/**', 'Glob', { pattern: 'l2/**', path: 'dir' })).toBe('deny');
+      expect(verdict('secrets/**', 'Grep', { pattern: 'key', path: 'dir/ok' })).toBeUndefined();
+      // A link below the start that leads out of the checkout: not walked, so still allowed;
+      // started at it, refused before policies.
+      symlinkSync(outside, join(wt, 'dir', 'out'));
+      expect(ask('Grep', { pattern: 'key', path: 'dir' }).allow).toBe(true);
+      expect(ask('Grep', { pattern: 'key', path: 'dir/out' }).allow).toBe(false);
+    });
+
+    // Glob passes its pattern as ripgrep `--glob`, which compares names as walked, case-sensitively
+    // (2.1.319 binary; capability matrix, #344). A search's start is opened by the file system.
+    it('resolves a search start in another letter case as the file system does (#344)', () => {
+      symlinkSync(join(wt, 'secrets'), join(wt, 'link'));
+      let caseSensitive = true;
+      try {
+        lstatSync(join(wt, 'LINK'));
+        caseSensitive = false;
+      } catch {
+        // No `LINK`: a case-sensitive file system, where Glob reaches nothing through it.
+      }
+      const expected = caseSensitive ? undefined : 'deny';
+      expect(verdict('secrets/**', 'Glob', { pattern: 'LINK/*' })).toBe(expected);
+      expect(verdict('secrets/**', 'Glob', { pattern: '*', path: 'LINK' })).toBe(expected);
+      expect(verdict('secrets/**', 'Grep', { pattern: 'key', path: 'LINK' })).toBe(expected);
+      // A name in another case is still matched by the rule, as a case-insensitive system reads it.
+      expect(verdict('secrets/**', 'Glob', { pattern: 'SECRETS/*' })).toBe('deny');
     });
   });
 
