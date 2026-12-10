@@ -245,6 +245,7 @@ export interface ReasonResult {
     outputTokens: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    cacheWrite1hTokens?: number;
     costUsd?: number;
     model?: string;
   };

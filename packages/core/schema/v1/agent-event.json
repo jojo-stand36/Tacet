@@ -144,6 +144,12 @@
           "minimum": 0,
           "maximum": 9007199254740991
         },
+        "cacheWrite1hTokens": {
+          "description": "Of cacheWriteTokens, those written with a 1-hour cache lifetime (delta, #371); absent when the vendor does not split them",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
         "contextUsed": {
           "description": "Tokens currently in context (gauge)",
           "type": "integer",

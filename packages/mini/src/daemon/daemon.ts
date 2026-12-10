@@ -98,6 +98,7 @@ import {
 } from './prompts.js';
 import { blockedByFailure, pickReady, type SchedulableSubtask } from './scheduler.js';
 import { decideToolRequest } from './tool-policy.js';
+import { addCache } from './turns.js';
 
 export interface MiniConductorOptions {
   store: EventStore;
@@ -223,6 +224,8 @@ export interface AsideUsage {
   /** Of `inputTokens`, read from and written to the prompt cache (#355). */
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** Of `cacheWriteTokens`, written with a 1-hour lifetime (#371). */
+  cacheWrite1hTokens?: number;
   costUsd?: number;
   model?: string;
 }
@@ -693,6 +696,7 @@ export class MiniConductor {
     const charge = (u: AsideUsage) => {
       used.inputTokens += u.inputTokens;
       used.outputTokens += u.outputTokens;
+      addCache(used, u);
       if (u.costUsd !== undefined) used.costUsd = (used.costUsd ?? 0) + u.costUsd;
       if (u.model !== undefined) used.model = u.model;
     };

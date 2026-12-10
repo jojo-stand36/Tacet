@@ -10,10 +10,16 @@ export interface ModelPrice {
   cacheReadPerMTok?: number;
   /**
    * Input tokens written to a cache, at the shortest cache lifetime the vendor prices (#355):
-   * Anthropic's 5 minutes, OpenAI's 30 minutes. A write that lives longer costs more and is
-   * undercounted. Absent: charged at the input rate.
+   * Anthropic's 5 minutes, OpenAI's 30 minutes. Absent: charged at the input rate.
    */
   cacheWritePerMTok?: number;
+  /**
+   * Input tokens written to a cache with a 1-hour lifetime (#371): Anthropic's, where the usage
+   * says how many were (`cacheWrite1hTokens`). Absent: charged at the cache write rate. A longer
+   * write the usage does not tell apart (OpenAI's 12 hours) is charged at the cache write rate,
+   * and undercounted.
+   */
+  cacheWrite1hPerMTok?: number;
   /** A higher rate for a request whose prompt is longer than `aboveInputTokens`. */
   longContext?: {
     aboveInputTokens: number;
@@ -23,6 +29,8 @@ export interface ModelPrice {
     cacheReadPerMTok?: number;
     /** Absent: the tier's input rate. */
     cacheWritePerMTok?: number;
+    /** Absent: the tier's cache write rate, else its input rate. */
+    cacheWrite1hPerMTok?: number;
   };
   /**
    * The last UTC day (`YYYY-MM-DD`) this price holds, for a promotional price: usage after it has
@@ -59,31 +67,32 @@ export const BUILTIN_PRICES_CHECKED = '2026-11-16';
  * all on 2026-11-16. A model not here has no known cost and is never guessed.
  */
 export const BUILTIN_PRICES: PricingTable = {
-  // Anthropic: input, output, cache read, cache write (5 minutes).
-  'claude-fable-5-2': claude(8, 40, 0.2, 10),
-  'claude-fable-5-1': claude(10, 50, 0.25, 12.5),
-  'claude-fable-5': claude(10, 50, 1, 12.5),
-  'claude-opus-5-5': claude(4, 20, 0.2, 5),
-  'claude-opus-5': claude(5, 25, 0.5, 6.25),
-  'claude-opus-4-8': claude(5, 25, 0.5, 6.25),
-  'claude-opus-4-7': claude(5, 25, 0.5, 6.25),
-  'claude-opus-4-6': claude(5, 25, 0.5, 6.25),
-  'claude-opus-4-5-20251101': claude(5, 25, 0.5, 6.25),
-  'claude-sonnet-5-5': claude(2, 10, 0.1, 2.5),
-  'claude-sonnet-5': claude(2, 10, 0.2, 2.5),
-  'claude-sonnet-4-6': claude(3, 15, 0.3, 3.75),
-  'claude-sonnet-4-5-20250929': claude(3, 15, 0.3, 3.75),
+  // Anthropic: input, output, cache read, cache write (5 minutes), cache write (1 hour, #371).
+  'claude-fable-5-2': claude(8, 40, 0.2, 10, 16),
+  'claude-fable-5-1': claude(10, 50, 0.25, 12.5, 20),
+  'claude-fable-5': claude(10, 50, 1, 12.5, 20),
+  'claude-opus-5-5': claude(4, 20, 0.2, 5, 8),
+  'claude-opus-5': claude(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-8': claude(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-7': claude(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-6': claude(5, 25, 0.5, 6.25, 10),
+  'claude-opus-4-5-20251101': claude(5, 25, 0.5, 6.25, 10),
+  'claude-sonnet-5-5': claude(2, 10, 0.1, 2.5, 4),
+  'claude-sonnet-5': claude(2, 10, 0.2, 2.5, 4),
+  'claude-sonnet-4-6': claude(3, 15, 0.3, 3.75, 6),
+  'claude-sonnet-4-5-20250929': claude(3, 15, 0.3, 3.75, 6),
   'claude-haiku-5-5': {
-    ...claude(0.1, 0.5, 0.01, 0.125),
+    ...claude(0.1, 0.5, 0.01, 0.125, 0.2),
     longContext: {
       aboveInputTokens: 100_000,
       inputPerMTok: 0.5,
       outputPerMTok: 2.5,
       cacheReadPerMTok: 0.05,
       cacheWritePerMTok: 0.625,
+      cacheWrite1hPerMTok: 1,
     },
   },
-  'claude-haiku-4-5-20251001': claude(1, 5, 0.1, 1.25),
+  'claude-haiku-4-5-20251001': claude(1, 5, 0.1, 1.25, 2),
   // OpenAI, read from https://developers.openai.com/api/docs/pricing.md on 2026-11-16, standard
   // tier ("Short context: ≤272K input tokens. Long context: >272K input tokens."): input, output,
   // cached input, cache write (30 minutes), then the long tier's input, output and cached input.
@@ -134,12 +143,19 @@ export const BUILTIN_PRICES: PricingTable = {
 };
 
 /** An Anthropic price: no long-context tier unless given. */
-function claude(input: number, output: number, read: number, write: number): ModelPrice {
+function claude(
+  input: number,
+  output: number,
+  read: number,
+  write: number,
+  write1h: number,
+): ModelPrice {
   return {
     inputPerMTok: input,
     outputPerMTok: output,
     cacheReadPerMTok: read,
     cacheWritePerMTok: write,
+    cacheWrite1hPerMTok: write1h,
   };
 }
 
@@ -242,13 +258,20 @@ function resolve(
   }
   if (step) {
     if ('billedAs' in step) return resolve(step.billedAs, day, table, depth + 1);
-    const { inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok, longContext } =
-      step.price;
+    const {
+      inputPerMTok,
+      outputPerMTok,
+      cacheReadPerMTok,
+      cacheWritePerMTok,
+      cacheWrite1hPerMTok,
+      longContext,
+    } = step.price;
     return {
       inputPerMTok,
       outputPerMTok,
       ...(cacheReadPerMTok !== undefined ? { cacheReadPerMTok } : {}),
       ...(cacheWritePerMTok !== undefined ? { cacheWritePerMTok } : {}),
+      ...(cacheWrite1hPerMTok !== undefined ? { cacheWrite1hPerMTok } : {}),
       ...(longContext ? { longContext } : {}),
     };
   }
@@ -262,6 +285,9 @@ function resolve(
  * of those, `cache.read` were read from a cache and `cache.write` written to one (#355), each at
  * its own rate where the price has one, else at the input rate. Without the split, every input
  * token is charged at the input rate: several times the bill for a cache-heavy agent loop.
+ * Of the writes, `cache.write1h` had a 1-hour lifetime (#371), charged at the 1-hour write rate
+ * where the price has one, else as the other writes; without it, every write is charged at the
+ * cache write rate.
  * The long-context rate applies when the event's input (cache included) is above the tier's
  * threshold: per request where the adapter reports per call, per turn where it reports a turn's
  * total (so a tier may apply to a turn of small requests).
@@ -270,7 +296,11 @@ export function costOf(
   price: DayPrice,
   inputTokens: number,
   outputTokens: number,
-  cache: { read?: number | undefined; write?: number | undefined } = {},
+  cache: {
+    read?: number | undefined;
+    write?: number | undefined;
+    write1h?: number | undefined;
+  } = {},
 ): number {
   const rate =
     price.longContext && inputTokens > price.longContext.aboveInputTokens
@@ -279,11 +309,15 @@ export function costOf(
   // Never more cache than input: a malformed report is charged as plain input.
   const read = Math.min(Math.max(cache.read ?? 0, 0), inputTokens);
   const write = Math.min(Math.max(cache.write ?? 0, 0), inputTokens - read);
+  // Never more 1-hour writes than writes.
+  const write1h = Math.min(Math.max(cache.write1h ?? 0, 0), write);
   const plain = inputTokens - read - write;
+  const writeRate = rate.cacheWritePerMTok ?? rate.inputPerMTok;
   return (
     (plain * rate.inputPerMTok +
       read * (rate.cacheReadPerMTok ?? rate.inputPerMTok) +
-      write * (rate.cacheWritePerMTok ?? rate.inputPerMTok) +
+      (write - write1h) * writeRate +
+      write1h * (rate.cacheWrite1hPerMTok ?? writeRate) +
       outputTokens * rate.outputPerMTok) /
     1_000_000
   );
@@ -296,11 +330,17 @@ export type PricingConfig = Readonly<
     {
       input_per_mtok: number;
       output_per_mtok: number;
+      cache_read_per_mtok?: number | undefined;
+      cache_write_per_mtok?: number | undefined;
+      cache_write_1h_per_mtok?: number | undefined;
       long_context?:
         | {
             above_input_tokens: number;
             input_per_mtok: number;
             output_per_mtok: number;
+            cache_read_per_mtok?: number | undefined;
+            cache_write_per_mtok?: number | undefined;
+            cache_write_1h_per_mtok?: number | undefined;
           }
         | undefined;
     }
@@ -311,15 +351,33 @@ export type PricingConfig = Readonly<
 export function pricingTable(config: PricingConfig | undefined): PricingTable {
   const table: Record<string, ModelPrice> = { ...BUILTIN_PRICES };
   for (const [model, p] of Object.entries(config ?? {})) {
+    const lc = p.long_context;
     table[model.trim().toLowerCase()] = {
       inputPerMTok: p.input_per_mtok,
       outputPerMTok: p.output_per_mtok,
-      ...(p.long_context
+      // Cache rates only when given (#370): absent, `costOf` charges the cache at the input rate.
+      ...(p.cache_read_per_mtok !== undefined ? { cacheReadPerMTok: p.cache_read_per_mtok } : {}),
+      ...(p.cache_write_per_mtok !== undefined
+        ? { cacheWritePerMTok: p.cache_write_per_mtok }
+        : {}),
+      ...(p.cache_write_1h_per_mtok !== undefined
+        ? { cacheWrite1hPerMTok: p.cache_write_1h_per_mtok }
+        : {}),
+      ...(lc
         ? {
             longContext: {
-              aboveInputTokens: p.long_context.above_input_tokens,
-              inputPerMTok: p.long_context.input_per_mtok,
-              outputPerMTok: p.long_context.output_per_mtok,
+              aboveInputTokens: lc.above_input_tokens,
+              inputPerMTok: lc.input_per_mtok,
+              outputPerMTok: lc.output_per_mtok,
+              ...(lc.cache_read_per_mtok !== undefined
+                ? { cacheReadPerMTok: lc.cache_read_per_mtok }
+                : {}),
+              ...(lc.cache_write_per_mtok !== undefined
+                ? { cacheWritePerMTok: lc.cache_write_per_mtok }
+                : {}),
+              ...(lc.cache_write_1h_per_mtok !== undefined
+                ? { cacheWrite1hPerMTok: lc.cache_write_1h_per_mtok }
+                : {}),
             },
           }
         : {}),

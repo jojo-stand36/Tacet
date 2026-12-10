@@ -1920,6 +1920,26 @@ describe('MiniConductor', () => {
       inputTokens: 7,
       outputTokens: 0,
     });
+    // The cache split is summed over what it charged (#355), with the 1-hour writes (#371).
+    await d.aside(id, 'gate', async ({ charge }) => {
+      charge({ inputTokens: 100, outputTokens: 1, cacheReadTokens: 50, cacheWriteTokens: 30 });
+      charge({
+        inputTokens: 100,
+        outputTokens: 1,
+        cacheWriteTokens: 40,
+        cacheWrite1hTokens: 25,
+      });
+      return 'ok';
+    });
+    expect(ofType('agent.usage', id).map((e) => e.data)).toContainEqual({
+      t: 'usage',
+      source: 'reported',
+      inputTokens: 200,
+      outputTokens: 2,
+      cacheReadTokens: 50,
+      cacheWriteTokens: 70,
+      cacheWrite1hTokens: 25,
+    });
     // stop() waits for a session of its own and aborts it.
     let aborted = false;
     let marker = '';
@@ -2489,6 +2509,37 @@ describe('planning', () => {
     expect(planner.discarded).toEqual([
       { vendorSessionId: planner.sessions[0]?.handle.vendorSessionId, cwd: '/repo' },
     ]);
+  });
+
+  it('sums the 1-hour cache writes over its turns (#371)', async () => {
+    const replies = [
+      'Sure! Let me think.',
+      '{"rationale":"r","subtasks":[{"key":"x","goal":"X","acceptanceCriteria":["done"]}]}',
+    ];
+    const planner = new ScriptedAdapter('planner', () => ({
+      do: 'reply',
+      text: replies.shift() ?? '',
+    }));
+    planner.replyUsage = { cacheReadTokens: 4, cacheWriteTokens: 3, cacheWrite1hTokens: 2 };
+    const p = new AdapterPlanner({
+      worker: { adapter: planner, authRoute: 'api_key' },
+      adapterId: 'planner',
+      model: 'mid',
+      cwd: '/repo',
+    });
+    const plan = await p.plan({
+      id: 't',
+      goal: 'Do X',
+      acceptanceCriteria: ['X done'],
+      priority: 'p2',
+      createdAt: new Date().toISOString(),
+    });
+    expect(plan.usage).toMatchObject({
+      inputTokens: 20,
+      cacheReadTokens: 8,
+      cacheWriteTokens: 6,
+      cacheWrite1hTokens: 4,
+    });
   });
 });
 
