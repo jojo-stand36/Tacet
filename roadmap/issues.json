@@ -1708,6 +1708,18 @@
       "body": "#24 sends only `ListTasks`, `GetTask` and `CancelTask` down the Conductor link (owner decision on #24). Creating a task in a live Mini-conductor (A2A `SendMessage` without `taskId`) and answering its escalations (`SendMessage` with the decision extension) over the link would let whoever holds the link's token start Workers or decide in the user's name, so they wait for an authenticated link (#330). This also lets `tacet run` hand a task to a live Mini-conductor (an auto-started `tacet mini`) instead of being refused by its lock, and lets an auto-started Mini-conductor resume unfinished tasks. Depends on #24 and #330.\n\n### Tasks\n- [ ] `SendMessage` over the link: new tasks (with the Conductor's `contextId`, stored on `task.created`) and answers (how the #269 one-time answer code applies there is an owner decision)\n- [ ] `tacet run` hands its task to a live Mini-conductor; the control port's `-32004` rule changes accordingly (ADR-003 addendum)\n- [ ] `tacet mini` and auto-start may resume unfinished tasks\n\n### Acceptance criteria\n- With an authenticated link, a task created over it runs to completion and an escalation answered over it resumes its Worker (tested both ways)\n- Without one, both are refused as today (tested)\n\n_See docs/ARCHITECTURE.md and docs/RESEARCH.md for context._"
     },
     {
+      "title": "Tool policies: Glob patterns that start with `!`",
+      "milestone": "M2 · Conductor & escalation",
+      "labels": [
+        "type:feature",
+        "area:mini",
+        "area:security",
+        "priority:p2",
+        "agent:either"
+      ],
+      "body": "Found in the review of #385. Claude Code's Glob passes its pattern straight to ripgrep as `--glob` (2.1.319), and ripgrep reads a `--glob` like a gitignore line:\n\n- a leading `!` is an exclude, so `!nothing/*` lists every file below the search path;\n- a leading `#` is a comment, so `#nothing/*` and `#` list everything too (found in this issue's review);\n- a pattern with no `/` inside, apart from a trailing one, matches at any depth, so `key.txt` lists `secrets/key.txt`.\n\nTacet's search policy (`decideToolRequest`) took the literal directories before the first wildcard as the pattern's start (`!nothing`, `#nothing`, `key.txt`), so a `match` deny or ask rule such as `secrets/**` was missed. It exposes file names only: a Read of what it lists is decided on its own path.\n\n### Tasks\n- [ ] Match a Glob whose pattern starts with `!` or `#`, or has no `/` inside, as a search of its whole start\n- [ ] Unit tests in `tool-policy.test.ts`, and live goals in `daemon-claude.test.ts`\n- [ ] Note it in the `decideToolRequest` doc comment and the capability matrix's Glob row\n\n### Acceptance criteria\n- With `{match: \"secrets/**\", decision: deny}`, `Glob {pattern: \"!nothing/*\"}`, `{pattern: \"#nothing/*\"}` and `{pattern: \"key.txt\"}` from the checkout are refused\n- Patterns with a `/` inside that start with neither are decided as before\n\n_See docs/ARCHITECTURE.md and docs/adr/004-escalation-gate.md for context._"
+    },
+    {
       "title": "Tool policies: Glob patterns whose leading directories repeat the end of their path",
       "milestone": "M2 · Conductor & escalation",
       "labels": [

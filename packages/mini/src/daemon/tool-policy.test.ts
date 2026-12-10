@@ -579,6 +579,40 @@ describe('decideToolRequest: unattended Worker tool policy (#200)', () => {
       expect(ask('Glob', { pattern: 'dangling/*' }).allow).toBe(false);
     });
 
+    it("matches the pattern Glob runs when it drops directories that repeat its path's end (#385)", () => {
+      writeFileSync(join(wt, 'src', 'secret.ts'), 'x');
+      // Glob lists `secrets/*` for `wt/secrets/*` from the checkout `wt`, and `src/secret*` for
+      // `src/secret*` from `src`, when the repeated directories are not real ones there.
+      expect(verdict('secrets/**', 'Glob', { pattern: 'wt/secrets/*' })).toBe('deny');
+      expect(verdict('src/secret*', 'Glob', { pattern: 'src/secret*', path: 'src' })).toBe('deny');
+      expect(
+        verdict('src/secret*', 'Glob', { pattern: 'src/secret*', path: join(wt, 'src') }),
+      ).toBe('deny');
+      // More than one directory, and a path through a link compared after symlinks too.
+      mkdirSync(join(wt, 'a', 'b', 'x'), { recursive: true });
+      expect(verdict('a/b/x/**', 'Glob', { pattern: 'a/b/x/*', path: 'a/b' })).toBe('deny');
+      symlinkSync('src', join(wt, 'lnk'));
+      expect(verdict('src/secret*', 'Glob', { pattern: 'src/secret*', path: 'lnk' })).toBe('deny');
+      expect(verdict('src/secret*', 'Glob', { pattern: 'lnk/secret*', path: 'lnk' })).toBe('deny');
+      // The checkout given through a symlink: its name as given counts too.
+      symlinkSync(wt, join(root, 'alias'));
+      const viaAlias = decideToolRequest(
+        { adapterId: 'claude-sdk', toolName: 'Glob', input: { pattern: 'alias/secrets/*' } },
+        join(root, 'alias'),
+      );
+      expect(viaAlias).toMatchObject({ allow: true });
+      expect(viaAlias.allow && viaAlias.roots).toContain('secrets');
+      // Glob never drops a pattern's last segment: an all-literal pattern keeps it.
+      mkdirSync(join(wt, 'p', 'q'), { recursive: true });
+      expect(verdict('p/q/z', 'Glob', { pattern: 'p/q', path: 'p/q' })).toBeUndefined();
+      // A pattern that repeats nothing is decided as before.
+      expect(verdict('src/secret*', 'Glob', { pattern: 'lib/*', path: 'src' })).toBeUndefined();
+      expect(verdict('secrets/**', 'Glob', { pattern: 'src/*.ts' })).toBeUndefined();
+      // A dropped directory is checked like any other: one that leads out is refused.
+      symlinkSync(outside, join(wt, 'src', 'out'));
+      expect(ask('Glob', { pattern: 'src/out/*', path: 'src' }).allow).toBe(false);
+    });
+
     // Claude Code's Grep and Glob run ripgrep without `--follow`: a link they meet while walking
     // is neither entered nor read (verified in the 2.1.319 binary; capability matrix, #344).
     it('matches a search on its start, not on links below it, which the tools do not walk (#344)', () => {
