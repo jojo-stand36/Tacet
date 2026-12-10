@@ -582,6 +582,18 @@ describe('decideToolRequest: unattended Worker tool policy (#200)', () => {
       expect(verdict('a/b/x/**', 'Glob', { pattern: 'a/b/x/*', path: 'a/b' })).toBe('deny');
       symlinkSync('src', join(wt, 'lnk'));
       expect(verdict('src/secret*', 'Glob', { pattern: 'src/secret*', path: 'lnk' })).toBe('deny');
+      expect(verdict('src/secret*', 'Glob', { pattern: 'lnk/secret*', path: 'lnk' })).toBe('deny');
+      // The checkout given through a symlink: its name as given counts too.
+      symlinkSync(wt, join(root, 'alias'));
+      const viaAlias = decideToolRequest(
+        { adapterId: 'claude-sdk', toolName: 'Glob', input: { pattern: 'alias/secrets/*' } },
+        join(root, 'alias'),
+      );
+      expect(viaAlias).toMatchObject({ allow: true });
+      expect(viaAlias.allow && viaAlias.roots).toContain('secrets');
+      // Glob never drops a pattern's last segment: an all-literal pattern keeps it.
+      mkdirSync(join(wt, 'p', 'q'), { recursive: true });
+      expect(verdict('p/q/z', 'Glob', { pattern: 'p/q', path: 'p/q' })).toBeUndefined();
       // A pattern that repeats nothing is decided as before.
       expect(verdict('src/secret*', 'Glob', { pattern: 'lib/*', path: 'src' })).toBeUndefined();
       expect(verdict('secrets/**', 'Glob', { pattern: 'src/*.ts' })).toBeUndefined();
