@@ -241,7 +241,7 @@ events:
 
 - **What each usage costs.** An `agent.usage` costs what the adapter reported. Where it reported nothing, its tokens are priced from a table of list prices: `BUILTIN_PRICES`, Anthropic, OpenAI and the Gemini CLI models on Google's page (#357), checked 2026-11-16 (capability matrix "Model API prices (#35)"), with the user's `pricing:` laid over it.
   - **Provisional estimates.** Table estimates are provisional per session: a cost the session reports later (claude-sdk's per turn, an ACP agent's `usage_update`) replaces them, so nothing is counted twice.
-  - **Prompt cache** (#355). `agent.usage` carries `cacheReadTokens` and `cacheWriteTokens`, both counted within `inputTokens`, where the vendor reports them (claude-sdk, `pty:claude`, Codex, and ACP agents whose prompt response carries the draft cache counts). An estimate prices them at the model's cache read and write rates; writes at the shortest cache lifetime the vendor prices (Anthropic 5 minutes, OpenAI 30 minutes), so a longer-lived write is undercounted. Where the split is absent, or the price has no cache rate (a user's `pricing:` entry, #370; Gemini's cache writes), the tokens are priced at the input rate, which can be several times the bill for a cache-heavy loop. Anthropic's 1-hour writes are priced at the 5-minute rate until #371. The planner's, the gate's and the reviewer's sessions carry the split too, summed over their turns into one usage event, so a long-context tier there applies to the sum.
+  - **Prompt cache** (#355). `agent.usage` carries `cacheReadTokens` and `cacheWriteTokens`, both counted within `inputTokens`, where the vendor reports them (claude-sdk, `pty:claude`, Codex, and ACP agents whose prompt response carries the draft cache counts). An estimate prices them at the model's cache read and write rates; writes at the shortest cache lifetime the vendor prices (Anthropic 5 minutes, OpenAI 30 minutes), so a longer-lived write is undercounted. A user's `pricing:` entry replaces a built-in price whole; it may give `cache_read_per_mtok` and `cache_write_per_mtok`, also within `long_context` (#370), and a `long_context` without its own cache rates charges the cache at the tier's input rate, not the base entry's cache rates. Where the split is absent, or the price has no cache rate (a `pricing:` entry without them; Gemini's cache writes), the tokens are priced at the input rate (a long-context tier's own input rate above its threshold), which can be several times the bill for a cache-heavy loop. Anthropic's 1-hour writes are priced at the 5-minute rate until #371. The planner's, the gate's and the reviewer's sessions carry the split too, summed over their turns into one usage event, so a long-context tier there applies to the sum.
   - **Prices by day** (#363). A usage event is priced at the price in force on its UTC day (`priceOn`). A promotional price holds through its last day (`until`); a later price, or the price of a model the vendor bills it as, takes over from a later day (`later`). A price that ends with nothing known after it leaves the model unpriced.
   - **Unpriced models.** A model with no price has no known cost: its tokens are counted as unpriced, never guessed.
 - **Hard caps fail safe.** The caps are a root task's (`task.budget.usd`, else `budget.per_task_usd`), this repo's for the UTC day (`budget.per_day_usd`), and the month's API-key cap (`budget.api_key_per_month_usd`, default 200).
@@ -254,6 +254,22 @@ events:
   - (b) soft thresholds (`budget.ask_thresholds_usd`) only notify: one `budget.threshold` event per threshold a task passes, and nothing stops;
   - (c) before anything runs on a model whose cost cannot be known (its adapter reports none, no price is known, and a cap applies), the user is asked once per model per repo (`budget.unpriced`). That covers the planner's tier, asked before a task is planned, and, before a sub-task runs, its Worker's, the reviewer's and the escalation gate's own reasoning. A plain yes allows it; anything else refuses it, and the tasks that need it fail. A refusal cannot be undone yet (#361): giving the model a price in the user's `pricing:` is the way back, as a priced model is not asked about. A question left on a task that was canceled is asked again on a task still waiting;
   - (d) `pricing:` is taken from the user layer only. In any other layer it is a config error, since a committed file could otherwise set prices to 0.
+    In `~/.tacet/config.yaml`, US dollars per million tokens:
+
+    ```yaml
+    pricing:
+      my-model:
+        input_per_mtok: 3
+        output_per_mtok: 15
+        cache_read_per_mtok: 0.3     # optional; absent: the input rate (#370)
+        cache_write_per_mtok: 3.75   # optional; absent: the input rate
+        long_context:                # optional
+          above_input_tokens: 200000
+          input_per_mtok: 6
+          output_per_mtok: 22.5
+          cache_read_per_mtok: 0.6   # optional; absent: this tier's input rate
+          cache_write_per_mtok: 7.5  # optional; absent: this tier's input rate
+    ```
 - **Owner decisions on #360 (2026-11-16, relayed by the coordinator):** no undo for a refusal yet (#361); the month cap counts subscription spend until the split lands; a month-cap raise applies to the repo that answered; a question left open on a canceled task is #362.
 - **Elsewhere:** the ADR-003 addendum (#35) is accepted (owner's approval on PR #360). The gate and the session profile read budget headroom from the ledger (#356); `tacet status` shows the cost by session profile. Gemini prices are in for the models Google's page lists (#357); the other Gemini CLI models stay unpriced.
 

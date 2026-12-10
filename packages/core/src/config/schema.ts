@@ -176,11 +176,17 @@ export const TacetConfig = z.strictObject({
       z.strictObject({
         input_per_mtok: z.number().nonnegative(),
         output_per_mtok: z.number().nonnegative(),
+        // Prompt-cache rates (#370): absent, cache reads and writes are charged at the input rate.
+        cache_read_per_mtok: z.number().nonnegative().optional(),
+        cache_write_per_mtok: z.number().nonnegative().optional(),
         long_context: z
           .strictObject({
             above_input_tokens: z.number().int().positive(),
             input_per_mtok: z.number().nonnegative(),
             output_per_mtok: z.number().nonnegative(),
+            // Absent: the long-context tier's input rate.
+            cache_read_per_mtok: z.number().nonnegative().optional(),
+            cache_write_per_mtok: z.number().nonnegative().optional(),
           })
           .optional(),
       }),
