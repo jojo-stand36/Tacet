@@ -196,6 +196,10 @@ describe('event log', () => {
     expect(store.query({ typePrefix: 'agent.message' })).toHaveLength(0);
     expect(store.query({ typePrefix: 'agent.usage' })).toHaveLength(4);
     expect(store.replay(tasksProjection)).toEqual(expected);
+    // A compaction that deletes events is counted, for incremental readers (#342).
+    expect(store.meta('compactions')).toBe('1');
+    expect(store.compact({ before: '2026-11-09T13:00:00.000Z' })).toBe(0);
+    expect(store.meta('compactions')).toBe('1');
 
     const raw = new Database(path);
     try {

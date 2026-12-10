@@ -1,12 +1,6 @@
-import {
-  budgetKey,
-  capOf,
-  costLedgerProjection,
-  pricingTable,
-  rootTaskId,
-  type TacetConfig,
-} from '@tacet/core';
+import { budgetKey, capOf, rootTaskId, type TacetConfig } from '@tacet/core';
 import type { EventStore } from '@tacet/core/node';
+import { ledgerProjection, liveReplay } from './live.js';
 
 /** A root task's budget as the hard caps count it (#356): the cap, what was spent, and whether spent. */
 export interface RootBudget {
@@ -33,7 +27,8 @@ export function rootBudget(
   rootTaskBudgetUsd: number | undefined,
   taskId: string,
 ): RootBudget {
-  const ledger = store.replay(costLedgerProjection(pricingTable(config?.pricing)));
+  // Folded incrementally (#342): only what was appended since the last call is read.
+  const ledger = liveReplay(store, ledgerProjection(config?.pricing));
   const key = rootTaskId(taskId);
   return {
     cap: capOf(ledger, 'task', key, config?.budget, rootTaskBudgetUsd),

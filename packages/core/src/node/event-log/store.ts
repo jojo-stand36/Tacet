@@ -31,7 +31,11 @@ export interface EventStore {
   query(filter?: EventFilter): StoredEvent[];
   /** Fold matching events, in log order, into a fresh projection state. */
   replay<S>(projection: Projection<S>, filter?: EventFilter): S;
-  /** Apply the retention policy. Returns how many events were deleted. */
+  /**
+   * Apply the retention policy. Returns how many events were deleted. A compaction that deletes
+   * any adds one to the log's `compactions` meta value (`meta('compactions')`, absent before the
+   * first), in the same transaction, so a reader that folds the log incrementally can tell (#342).
+   */
   compact(policy: RetentionPolicy): number;
   count(): number;
   /** The highest `seq` written so far, 0 for an empty log. `seq` is never reused. */
@@ -43,7 +47,7 @@ export interface AppendOptions {
   /**
    * Values to keep in the log's `meta` table in the same transaction as the events (#24: a
    * replica's cursor with the batch it covers). Keys are the caller's: `x.`-prefixed, so none
-   * can overwrite the log's own (`schema_version`, `compacting`, `log_id`).
+   * can overwrite the log's own (`schema_version`, `compacting`, `compactions`, `log_id`).
    */
   meta?: Readonly<Record<string, string>>;
 }
@@ -267,9 +271,16 @@ function storeOn(db: Database.Database, readonly: boolean): EventStore {
       types.forEach((t, i) => {
         params[`t${i}`] = t;
       });
-      return db
+      const deleted = db
         .prepare(`DELETE FROM events WHERE ts < @before AND (${matches.join(' OR ')})`)
         .run(params).changes;
+      if (deleted > 0) {
+        db.prepare(
+          `INSERT INTO meta (key, value) VALUES ('compactions', '1')
+           ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`,
+        ).run();
+      }
+      return deleted;
     } finally {
       db.prepare(`DELETE FROM meta WHERE key = 'compacting'`).run();
     }
