@@ -43,7 +43,12 @@ export const ToolSchemas = {
       goal: z.string(),
       acceptanceCriteria: z.array(z.string()),
       constraints: z.array(z.string()),
-      budgetRemaining: z.number().nullable().describe('USD left for this task, null if unlimited'),
+      budgetRemaining: z
+        .number()
+        .nullable()
+        .describe(
+          "USD left of your task's budget: its root task's, shared by all its sub-tasks (day and month caps not counted); null if unlimited",
+        ),
       relevantDecisions: z.array(DecisionSummary),
       handoff: HandoffPacket.optional(),
     }),
