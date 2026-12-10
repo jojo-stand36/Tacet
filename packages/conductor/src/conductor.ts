@@ -4,6 +4,7 @@ import {
   type A2AListTasksRequest,
   A2AListTasksResponse,
   A2ATask,
+  DEFAULT_CONFIG,
   type EventEnvelope,
   EventResumeResult,
   newUlid,
@@ -55,7 +56,23 @@ export interface StartConductorOptions {
   syncIntervalMs?: number;
   /** Start Mini-conductors for registered repos (`conductor.autostart`, off by default). */
   autostart?: AutostartOptions;
+  /** Replica retention (#334, `conductor.finished_task_days`): see `ReplicaRetentionOptions`. */
+  retention?: ReplicaRetentionOptions;
 }
+
+/**
+ * Retention for the replicas of forwarded events (#334): at start, and every `intervalMs`, each
+ * replica deletes the events of its finished task trees whose last event is over
+ * `finishedTaskDays` days old (by the Conductor's clock, `now`). Unfinished work is never pruned.
+ */
+export interface ReplicaRetentionOptions {
+  /** Default 30 (`conductor.finished_task_days`); 0 keeps finished tasks forever. */
+  finishedTaskDays?: number;
+  /** How often retention runs, in ms. Default 3600000 (hourly). */
+  intervalMs?: number;
+}
+
+const DAY_MS = 86_400_000;
 
 export { MINI_EXIT_UNFINISHED } from '@tacet/core/node';
 
@@ -96,7 +113,12 @@ export interface Conductor {
    * tasks. Undefined when none is connected.
    */
   mini(repoId: string): MiniLink | undefined;
-  /** A registered repo's tasks as its forwarded events have them (#24), or undefined. */
+  /**
+   * A registered repo's tasks as its forwarded events have them (#24), or undefined. Folded
+   * incrementally (#334): a call reads only the events forwarded since the last. The state is
+   * shared between calls: read it, never change it. A finished task tree may be gone after
+   * retention (`retention`).
+   */
   tasks(repoId: string): TasksState | undefined;
   /** Stop: drop the connections (recorded as closed), remove the runtime file, free the lock. */
   close(): Promise<void>;
@@ -443,6 +465,31 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
     syncing.unref();
     sync();
 
+    // Replica retention (#334): at start, after `sync` dropped replicas of repos gone, then hourly.
+    const keepDays = o.retention?.finishedTaskDays ?? DEFAULT_CONFIG.conductor.finished_task_days;
+    const retain = () => {
+      if (keepDays <= 0 || closing) return;
+      const before = new Date(now().getTime() - keepDays * DAY_MS);
+      let repoIds: string[];
+      try {
+        repoIds = copies.list();
+      } catch (err) {
+        report(err);
+        return;
+      }
+      for (const repoId of repoIds) {
+        try {
+          copies.prune(repoId, before);
+        } catch (err) {
+          // Its events stay, for the next run: a busy or full disk never takes the daemon down.
+          report(err);
+        }
+      }
+    };
+    retain();
+    const retaining = setInterval(retain, o.retention?.intervalMs ?? 3_600_000);
+    retaining.unref();
+
     if (o.autostart) auto = autostarter(o.autostart, registry, live, report);
 
     let closed: Promise<void> | undefined;
@@ -458,6 +505,7 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
         closed ??= (async () => {
           clearInterval(beat);
           clearInterval(syncing);
+          clearInterval(retaining);
           auto?.stop();
           closing = true;
           try {

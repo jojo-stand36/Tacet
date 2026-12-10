@@ -37,6 +37,12 @@ export interface EventStore {
    * first), in the same transaction, so a reader that folds the log incrementally can tell (#342).
    */
   compact(policy: RetentionPolicy): number;
+  /**
+   * Delete every event of these tasks (by the envelope's `taskId`), whatever its type or age, and
+   * nothing else (#334: a Conductor replica's finished tasks). Returns how many were deleted, and
+   * is counted in `compactions` as `compact` is. The caller decides which tasks may go.
+   */
+  compactTasks(taskIds: readonly string[]): number;
   count(): number;
   /** The highest `seq` written so far, 0 for an empty log. `seq` is never reused. */
   lastSeq(): number;
@@ -259,21 +265,11 @@ function storeOn(db: Database.Database, readonly: boolean): EventStore {
     return db.prepare(sql).all(params) as Row[];
   };
 
-  const compactTx = db.transaction((policy: RetentionPolicy): number => {
-    const types = policy.dropTypes ?? [...DEFAULT_DROP_TYPES];
-    if (types.length === 0) return 0;
+  /** Run a DELETE on `events` the append-only trigger allows, counting it in `compactions`. */
+  const deleting = (run: () => number): number => {
     db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('compacting', '1')`).run();
     try {
-      const matches = types.map(
-        (_, i) => `(type = @t${i} OR substr(type, 1, length(@t${i}) + 1) = @t${i} || '.')`,
-      );
-      const params: Record<string, string> = { before: policy.before };
-      types.forEach((t, i) => {
-        params[`t${i}`] = t;
-      });
-      const deleted = db
-        .prepare(`DELETE FROM events WHERE ts < @before AND (${matches.join(' OR ')})`)
-        .run(params).changes;
+      const deleted = run();
       if (deleted > 0) {
         db.prepare(
           `INSERT INTO meta (key, value) VALUES ('compactions', '1')
@@ -284,6 +280,32 @@ function storeOn(db: Database.Database, readonly: boolean): EventStore {
     } finally {
       db.prepare(`DELETE FROM meta WHERE key = 'compacting'`).run();
     }
+  };
+  const compactTx = db.transaction((policy: RetentionPolicy): number => {
+    const types = policy.dropTypes ?? [...DEFAULT_DROP_TYPES];
+    if (types.length === 0) return 0;
+    return deleting(() => {
+      const matches = types.map(
+        (_, i) => `(type = @t${i} OR substr(type, 1, length(@t${i}) + 1) = @t${i} || '.')`,
+      );
+      const params: Record<string, string> = { before: policy.before };
+      types.forEach((t, i) => {
+        params[`t${i}`] = t;
+      });
+      return db
+        .prepare(`DELETE FROM events WHERE ts < @before AND (${matches.join(' OR ')})`)
+        .run(params).changes;
+    });
+  });
+  const compactTasksTx = db.transaction((taskIds: readonly string[]): number => {
+    if (taskIds.length === 0) return 0;
+    // One JSON parameter, so no list is too long for SQLite's bound-parameter limit.
+    return deleting(
+      () =>
+        db
+          .prepare(`DELETE FROM events WHERE task_id IN (SELECT value FROM json_each(?))`)
+          .run(JSON.stringify(taskIds)).changes,
+    );
   });
 
   return {
@@ -302,6 +324,10 @@ function storeOn(db: Database.Database, readonly: boolean): EventStore {
     compact: (policy) => {
       if (readonly) throw new Error('event log opened read-only');
       return compactTx(policy);
+    },
+    compactTasks: (taskIds) => {
+      if (readonly) throw new Error('event log opened read-only');
+      return compactTasksTx(taskIds);
     },
     count: () => (db.prepare('SELECT count(*) AS n FROM events').get() as { n: number }).n,
     // AUTOINCREMENT's high-water mark, so a seq compacted away still counts.

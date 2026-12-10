@@ -249,7 +249,10 @@ describe('loadConfig', () => {
   });
 
   it('keeps Conductor auto-start off by default and lets only the user turn it on (#23)', () => {
-    expect(loadConfig({ userDir, repoRoot }).config.conductor).toEqual({ autostart: false });
+    expect(loadConfig({ userDir, repoRoot }).config.conductor).toEqual({
+      autostart: false,
+      finished_task_days: 30,
+    });
     write(join(userDir, 'config.yaml'), 'conductor: { autostart: true }\n');
     expect(loadConfig({ userDir }).config.conductor?.autostart).toBe(true);
     for (const file of ['tacet.yaml', 'local.yaml']) {
@@ -259,6 +262,30 @@ describe('loadConfig', () => {
     }
     expect(() =>
       loadConfig({ userDir, repoRoot, task: { conductor: { autostart: false } } }),
+    ).toThrow(/conductor: only the user layer/);
+  });
+
+  it('keeps finished tasks in Conductor replicas 30 days by default, set by the user only (#334)', () => {
+    write(join(userDir, 'config.yaml'), 'conductor: { finished_task_days: 7 }\n');
+    expect(loadConfig({ userDir }).config.conductor).toEqual({
+      autostart: false,
+      finished_task_days: 7,
+    });
+    // 0 keeps them forever.
+    write(join(userDir, 'config.yaml'), 'conductor: { finished_task_days: 0 }\n');
+    expect(loadConfig({ userDir }).config.conductor?.finished_task_days).toBe(0);
+    for (const bad of ['-1', '1.5', '"30"']) {
+      write(join(userDir, 'config.yaml'), `conductor: { finished_task_days: ${bad} }\n`);
+      expect(() => loadConfig({ userDir }), bad).toThrow(/conductor\.finished_task_days/);
+    }
+    rmSync(join(userDir, 'config.yaml'));
+    for (const file of ['tacet.yaml', 'local.yaml']) {
+      write(join(repoRoot, '.tacet', file), 'conductor: { finished_task_days: 1 }\n');
+      expect(() => loadConfig({ userDir, repoRoot })).toThrow(/conductor: only the user layer/);
+      rmSync(join(repoRoot, '.tacet', file));
+    }
+    expect(() =>
+      loadConfig({ userDir, repoRoot, task: { conductor: { finished_task_days: 1 } } }),
     ).toThrow(/conductor: only the user layer/);
   });
 

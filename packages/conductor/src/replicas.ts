@@ -5,11 +5,13 @@ import {
   EVENT_BATCH_MAX_BYTES,
   EventEnvelope,
   isForwardable,
+  type Projection,
   TacetEventParams,
+  type TaskState,
   type TasksState,
   tasksProjection,
 } from '@tacet/core';
-import { conductorStatePaths, type EventStore, openEventStore } from '@tacet/core/node';
+import { conductorStatePaths, type EventStore, liveReplay, openEventStore } from '@tacet/core/node';
 
 /** Where a replica stands: the Mini-conductor log it copies and the `seq` it has through. */
 export interface ReplicaCursor {
@@ -21,6 +23,91 @@ export interface ReplicaCursor {
 export type TakeResult =
   | { ok: true; stored: number; skipped: number }
   | { ok: false; violation: string };
+
+/** Task states a task does not leave (A2A's terminal states): the Mini-conductor's own set. */
+export const FINISHED_TASK_STATES: ReadonlySet<TaskState> = new Set([
+  'completed',
+  'failed',
+  'canceled',
+  'rejected',
+]);
+
+/**
+ * When each task id of a replica last had an event (ms since the epoch, the envelope's `ts`): what
+ * replica retention measures age by (#334). Any event that names the task counts, one the task
+ * projection skips included. Folded in place, since only `liveReplay` holds a state of it.
+ */
+const lastEventAt: Projection<Map<string, number>> = {
+  name: 'replica-task-last-event',
+  initial: () => new Map(),
+  apply(state, e) {
+    if (e.taskId === undefined) return state;
+    const at = Date.parse(e.ts);
+    if (!Number.isNaN(at) && at > (state.get(e.taskId) ?? Number.NEGATIVE_INFINITY)) {
+      state.set(e.taskId, at);
+    }
+    return state;
+  },
+};
+
+/**
+ * The task ids of a replica that retention may delete (#334): every task of a tree (a task, its
+ * sub-tasks and its parent, as `task.created` links them) none of whose tasks is unfinished and
+ * none of which had an event at or after `before` (ms); and the ids events name whose task the
+ * replica does not have (no `task.created`), once their last event is as old. A tree with an
+ * unfinished task is kept whole, so the tasks of unfinished work fold exactly as before: the task
+ * projection folds each task from its own events only, and none of those goes.
+ */
+export function expiredTaskIds(
+  tasks: TasksState,
+  lastEvent: ReadonlyMap<string, number>,
+  before: number,
+): string[] {
+  const old = (id: string) => (lastEvent.get(id) ?? Number.POSITIVE_INFINITY) < before;
+  // A tree is a connected part of the parent links: safe even if a log's links make a cycle.
+  const links = new Map<string, string[]>();
+  const link = (a: string, b: string) => {
+    let l = links.get(a);
+    if (!l) {
+      l = [];
+      links.set(a, l);
+    }
+    l.push(b);
+  };
+  for (const [id, view] of Object.entries(tasks.tasks)) {
+    const parent = view.task.parentId;
+    if (parent !== undefined && parent !== id && tasks.tasks[parent]) {
+      link(id, parent);
+      link(parent, id);
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const start of Object.keys(tasks.tasks)) {
+    if (seen.has(start)) continue;
+    const tree: string[] = [];
+    const todo = [start];
+    seen.add(start);
+    for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
+      tree.push(id);
+      for (const next of links.get(id) ?? []) {
+        if (!seen.has(next)) {
+          seen.add(next);
+          todo.push(next);
+        }
+      }
+    }
+    const done = tree.every((id) => {
+      const view = tasks.tasks[id];
+      return view !== undefined && FINISHED_TASK_STATES.has(view.state) && old(id);
+    });
+    if (done) out.push(...tree);
+  }
+  for (const id of lastEvent.keys()) {
+    if (!tasks.tasks[id] && old(id)) out.push(id);
+  }
+  return out;
+}
 
 const CURSOR = 'x.cursor';
 const REGISTRATION = 'x.registration';
@@ -123,11 +210,34 @@ export function replicas(stateDir: string) {
       return store(repoId).meta(REGISTRATION);
     },
 
-    /** The repo's tasks as its forwarded events have them. */
+    /**
+     * The repo's tasks as its forwarded events have them, folded incrementally (#334): only the
+     * events stored since the last call are read, and the whole replica again after retention
+     * deleted some. The state is shared by every caller: read it, never change it.
+     */
     tasks(repoId: string): TasksState | undefined {
       if (!REPO_ID.test(repoId)) return undefined;
       if (!open.has(repoId) && !existsSync(join(dirOf(repoId), 'events.db'))) return undefined;
-      return store(repoId).replay(tasksProjection);
+      return liveReplay(store(repoId), tasksProjection);
+    },
+
+    /**
+     * Replica retention (#334): delete every event of the repo's finished task trees whose last
+     * event is older than `before` (see `expiredTaskIds`), in one transaction. Returns how many
+     * events went. Never an event of a tree with unfinished work, nor one with no task.
+     */
+    prune(repoId: string, before: Date): number {
+      if (!REPO_ID.test(repoId)) return 0;
+      if (!open.has(repoId) && !existsSync(join(dirOf(repoId), 'events.db'))) return 0;
+      const s = store(repoId);
+      // Synchronous from the fold to the delete: no batch is taken in between, so a task that
+      // gets a new event is never judged on the events before it.
+      const ids = expiredTaskIds(
+        liveReplay(s, tasksProjection),
+        liveReplay(s, lastEventAt),
+        before.getTime(),
+      );
+      return s.compactTasks(ids);
     },
 
     /** Repo ids with a replica on disk. */

@@ -209,6 +209,31 @@ describe('event log', () => {
     }
   });
 
+  it('deletes every event of the tasks named, and nothing else, counted as a compaction (#334)', () => {
+    store.append(fixture);
+    const ids = [...new Set(fixture.map((e) => (e as { taskId?: string }).taskId))].filter(
+      (t): t is string => t !== undefined,
+    );
+    const [gone, ...kept] = ids;
+    expect(gone).toBeDefined();
+    const before = store.query({ taskId: gone as string }).length;
+    expect(store.compactTasks([])).toBe(0);
+    expect(store.meta('compactions')).toBeUndefined();
+    expect(store.compactTasks([gone as string, 'no-such-task'])).toBe(before);
+    expect(store.query({ taskId: gone as string })).toHaveLength(0);
+    expect(store.count()).toBe(30 - before);
+    for (const t of kept) expect(store.query({ taskId: t }).length).toBeGreaterThan(0);
+    expect(store.meta('compactions')).toBe('1');
+    expect(store.compactTasks([gone as string])).toBe(0);
+    expect(store.meta('compactions')).toBe('1');
+    const reader = openEventStore(path, { readonly: true });
+    try {
+      expect(() => reader.compactTasks(['x'])).toThrow(/read-only/);
+    } finally {
+      reader.close();
+    }
+  });
+
   it('keeps the worktree registry (workspace.*) through retention (#126)', () => {
     store.append({
       v: 1,

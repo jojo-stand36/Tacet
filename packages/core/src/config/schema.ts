@@ -303,10 +303,26 @@ export const TacetConfig = z.strictObject({
   /**
    * The Conductor (#23). With `autostart` on, `tacet up` starts a Mini-conductor (`tacet mini`)
    * for each registered repo that has none; one with unfinished tasks refuses to start and is not
-   * retried. Off by default (owner decision on #23). Only the user layer may set it: a repo's
-   * committed config must not make the user's Conductor start processes.
+   * retried. Off by default (owner decision on #23). `finished_task_days` (#334): the Conductor's
+   * replica of a repo's forwarded events keeps a finished task tree (every task of it completed,
+   * failed, canceled or rejected) until its last event is that many days old, then deletes all of
+   * its events; unfinished work is never pruned. 0 keeps finished tasks forever. Only the user
+   * layer may set either: a repo's committed config must not make the user's Conductor start
+   * processes or decide what it keeps.
    */
-  conductor: z.strictObject({ autostart: z.boolean() }).partial().optional(),
+  conductor: z
+    .strictObject({
+      autostart: z.boolean(),
+      finished_task_days: z
+        .number()
+        .int()
+        .min(0)
+        .describe(
+          "Days the Conductor's replicas keep a finished task tree after its last event; 0 keeps them forever",
+        ),
+    })
+    .partial()
+    .optional(),
 });
 /** One config file as written: every key is optional. */
 export type TacetConfig = z.infer<typeof TacetConfig>;
@@ -330,7 +346,7 @@ export const DEFAULT_CONFIG = {
     verify_fix_attempts: 2,
   },
   worktrees: { remove_merged: true, idle_days: 7 },
-  conductor: { autostart: false },
+  conductor: { autostart: false, finished_task_days: 30 },
 } satisfies TacetConfig;
 
 /** Checks that only make sense on the merged result. */
