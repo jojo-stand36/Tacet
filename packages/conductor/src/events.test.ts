@@ -21,7 +21,28 @@ import {
 } from '@tacet/core/node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type Conductor, startConductor } from './conductor.js';
-import { replicaDir } from './replicas.js';
+import { replicaDir, replicas } from './replicas.js';
+
+/** A replica whose `compactTasks` fails (#334): set to its repo id, cleared after each test. */
+const failing = vi.hoisted(() => ({ repoId: undefined as string | undefined, calls: 0 }));
+vi.mock('@tacet/core/node', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@tacet/core/node')>();
+  return {
+    ...real,
+    openEventStore: (...args: Parameters<typeof real.openEventStore>) => {
+      const s = real.openEventStore(...args);
+      const compactTasks = s.compactTasks;
+      s.compactTasks = (ids) => {
+        if (failing.repoId !== undefined && args[0].includes(failing.repoId)) {
+          failing.calls += 1;
+          throw new Error('disk full');
+        }
+        return compactTasks(ids);
+      };
+      return s;
+    },
+  };
+});
 
 /** Events up the link, as the Conductor takes them (#24). A stand-in Mini-conductor sends them. */
 describe('the Conductor taking forwarded events', () => {
@@ -361,6 +382,8 @@ describe('the Conductor keeping its replicas bounded (#334)', () => {
     s.close();
   });
   afterEach(async () => {
+    failing.repoId = undefined;
+    failing.calls = 0;
     await Promise.all(clients.splice(0).map((c) => c.close()));
     await Promise.all(running.splice(0).map((c) => c.close()));
     vi.restoreAllMocks();
@@ -474,10 +497,12 @@ describe('the Conductor keeping its replicas bounded (#334)', () => {
     await more([created('later'), env('later', 'task.status', { state: 'failed' })]);
     await vi.waitFor(() => expect(c.tasks(repoId)?.tasks.later).toBeDefined());
     await stop(c);
-    c = await start({ finishedTaskDays: 3, intervalMs: 30 });
+    c = await start({ finishedTaskDays: 3, intervalMs: 1000 });
     expect(c.tasks(repoId)?.tasks.later).toBeDefined();
     clock += 4 * DAY;
-    await vi.waitFor(() => expect(Object.keys(c.tasks(repoId)?.tasks ?? {})).toEqual(['open']));
+    await vi.waitFor(() => expect(Object.keys(c.tasks(repoId)?.tasks ?? {})).toEqual(['open']), {
+      timeout: 3000,
+    });
     expect(c.tasks(repoId)?.tasks.open).toEqual(open);
   });
 
@@ -492,11 +517,77 @@ describe('the Conductor keeping its replicas bounded (#334)', () => {
     expect(c.tasks(repoId)?.tasks.done).toBeDefined();
     await stop(c);
     clock += 365 * DAY;
-    c = await start({ finishedTaskDays: 0, intervalMs: 20 });
-    await new Promise((r) => setTimeout(r, 80));
+    c = await start({ finishedTaskDays: 0, intervalMs: 1000 });
+    await new Promise((r) => setTimeout(r, 1200));
     expect(c.tasks(repoId)?.tasks.done).toBeDefined();
     await stop(c);
     c = await start();
     expect(c.tasks(repoId)?.tasks ?? {}).toEqual({});
+  });
+
+  it('refuses a retention interval under a second or not finite, taking nothing', async () => {
+    for (const intervalMs of [999, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(start({ intervalMs }), String(intervalMs)).rejects.toThrow(RangeError);
+    }
+    // Nothing was taken: a Conductor starts as before.
+    const c = await start({ intervalMs: 1000 });
+    expect(c.port).toBeGreaterThan(0);
+  });
+
+  it('reports a replica that cannot be pruned and still prunes the others, never throwing', async () => {
+    // Two more registered repos, each with a replica holding one finished task.
+    const repos = ['a', 'b'].map((name) => {
+      const path = join(root, `repo-${name}`);
+      mkdirSync(path);
+      execFileSync('git', ['init', '-q', path]);
+      return { id: repoStatePaths(path).repoId, path, registration: newUlid() };
+    });
+    const log = openEventStore(conductorStatePaths(stateDir).events);
+    const seed = replicas(stateDir);
+    try {
+      for (const r of repos) {
+        log.append({
+          v: 1,
+          id: r.registration,
+          ts: new Date(clock).toISOString(),
+          source: { kind: 'conductor', id: 'cli' },
+          repo: r.id,
+          type: 'registry.repo_added',
+          data: { repoId: r.id, repoPath: r.path },
+        });
+        seed.adopt(r.id, r.registration);
+        const events = [created('done'), env('done', 'task.status', { state: 'completed' })];
+        expect(seed.take(r.id, 'log-a', { logId: 'log-a', throughSeq: 2, events })).toMatchObject({
+          ok: true,
+        });
+      }
+    } finally {
+      seed.close();
+      log.close();
+    }
+    const [a, b] = repos as [(typeof repos)[0], (typeof repos)[0]];
+    failing.repoId = a.id;
+    const errors: string[] = [];
+    clock += 4 * DAY;
+    const c = await startConductor({
+      stateDir,
+      runDir,
+      syncIntervalMs: 30,
+      now: () => new Date(clock),
+      retention: { finishedTaskDays: 3, intervalMs: 1000 },
+      onError: (m) => errors.push(m),
+    });
+    running.push(c);
+    // At start: the failing replica is reported and keeps its events; the other is pruned.
+    expect(errors).toEqual(['disk full']);
+    expect(c.tasks(a.id)?.tasks.done).toBeDefined();
+    expect(c.tasks(b.id)?.tasks ?? {}).toEqual({});
+    // On the interval too, reported again and never thrown (an uncaught throw fails the run).
+    await vi.waitFor(() => expect(failing.calls).toBeGreaterThanOrEqual(2), { timeout: 3000 });
+    expect(errors.every((m) => m === 'disk full')).toBe(true);
+    expect(c.tasks(b.id)?.tasks ?? {}).toEqual({});
+    // Once the disk is back, the next run prunes it.
+    failing.repoId = undefined;
+    await vi.waitFor(() => expect(c.tasks(a.id)?.tasks ?? {}).toEqual({}), { timeout: 3000 });
   });
 });

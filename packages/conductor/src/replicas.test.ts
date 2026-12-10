@@ -298,6 +298,30 @@ describe('Conductor replicas: incremental tasks view and retention (#334)', () =
     expect(copies.tasks(REPO)).toEqual(oracle(root));
   });
 
+  it('keeps a task whose task.created this version cannot read, with every event (ADR-003)', () => {
+    take([
+      // A newer Mini-conductor's task: a `task.created` this version's schema refuses.
+      env('newer', 'task.created', { id: 'newer', goal: { text: 'g' } }, at(0)),
+      status('newer', 'completed', at(0)),
+      env('newer', 'task.checkpoint', { future: true }, at(0)),
+      // A readable, finished sub-task of it stays with it.
+      ...finishedTask('newer/1', 0, 'completed', 'newer'),
+      // An unreadable sub-task of a readable, finished root keeps the root too.
+      ...finishedTask('root', 0),
+      env('root/1', 'task.created', { id: 'root/1', parentId: 'root', goal: 7 }, at(0)),
+      // An old event whose task has no `task.created` at all still goes.
+      usage('stray', at(0)),
+    ]);
+    const view = copies.tasks(REPO);
+    expect(view?.tasks.newer).toBeUndefined();
+    expect(view?.tasks['root/1']).toBeUndefined();
+    const count = replicaCount(root);
+    expect(copies.prune(REPO, at(5))).toBe(1);
+    expect(replicaCount(root)).toBe(count - 1);
+    expect(Object.keys(copies.tasks(REPO)?.tasks ?? {}).sort()).toEqual(['newer/1', 'root']);
+    expect(copies.prune(REPO, at(500))).toBe(0);
+  });
+
   it('prunes nothing for a repo with no replica, or not a repo id', () => {
     expect(copies.prune(REPO, at(5))).toBe(0);
     expect(copies.prune('../escape', at(5))).toBe(0);
@@ -306,6 +330,9 @@ describe('Conductor replicas: incremental tasks view and retention (#334)', () =
 });
 
 describe('expiredTaskIds (#334)', () => {
+  /** A `created` index for tasks whose `task.created` was read (their parents are in the view). */
+  const index = (ids: string[]) =>
+    new Map<string, string | undefined>(ids.map((id) => [id, undefined]));
   const view = (id: string, state: TaskState, parentId?: string) => ({
     task: {
       id,
@@ -334,18 +361,43 @@ describe('expiredTaskIds (#334)', () => {
       },
       skipped: [],
     };
-    const last = new Map([
+    const lastEventAt = new Map([
       ['a', 1],
       ['b', 1],
       ['c', 1],
       ['d', 1],
     ]);
-    expect(expiredTaskIds(tasks, last, 2).sort()).toEqual(['a', 'b']);
-    expect(expiredTaskIds(tasks, last, 1)).toEqual([]);
+    const created = index(['a', 'b', 'c', 'd']);
+    expect(expiredTaskIds(tasks, { lastEventAt, created }, 2).sort()).toEqual(['a', 'b']);
+    expect(expiredTaskIds(tasks, { lastEventAt, created }, 1)).toEqual([]);
   });
 
   it('never deletes a task it has no time for', () => {
     const tasks: TasksState = { tasks: { a: view('a', 'completed') }, skipped: [] };
-    expect(expiredTaskIds(tasks, new Map(), Number.MAX_SAFE_INTEGER)).toEqual([]);
+    const idx = { lastEventAt: new Map(), created: index(['a']) };
+    expect(expiredTaskIds(tasks, idx, Number.MAX_SAFE_INTEGER)).toEqual([]);
+  });
+
+  it('treats a created task missing from the view as unfinished, and reaps only ids never created', () => {
+    const tasks: TasksState = {
+      tasks: { a: view('a', 'completed'), 'u/1': view('u/1', 'completed', 'u') },
+      skipped: [],
+    };
+    const lastEventAt = new Map([
+      ['a', 1],
+      ['u', 1],
+      ['u/1', 1],
+      ['stray', 1],
+    ]);
+    const created = new Map<string, string | undefined>([
+      ['a', undefined],
+      ['u', undefined],
+      ['u/1', 'u'],
+    ]);
+    expect(expiredTaskIds(tasks, { lastEventAt, created }, 2).sort()).toEqual(['a', 'stray']);
+    // An unreadable child named by its raw `parentId` keeps a readable root too.
+    created.set('a/x', 'a');
+    lastEventAt.set('a/x', 1);
+    expect(expiredTaskIds(tasks, { lastEventAt, created }, 2)).toEqual(['stray']);
   });
 });

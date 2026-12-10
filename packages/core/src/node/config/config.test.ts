@@ -274,7 +274,10 @@ describe('loadConfig', () => {
     // 0 keeps them forever.
     write(join(userDir, 'config.yaml'), 'conductor: { finished_task_days: 0 }\n');
     expect(loadConfig({ userDir }).config.conductor?.finished_task_days).toBe(0);
-    for (const bad of ['-1', '1.5', '"30"']) {
+    // A hundred years at most: the cutoff stays a real date.
+    write(join(userDir, 'config.yaml'), 'conductor: { finished_task_days: 36500 }\n');
+    expect(loadConfig({ userDir }).config.conductor?.finished_task_days).toBe(36500);
+    for (const bad of ['-1', '1.5', '"30"', '36501']) {
       write(join(userDir, 'config.yaml'), `conductor: { finished_task_days: ${bad} }\n`);
       expect(() => loadConfig({ userDir }), bad).toThrow(/conductor\.finished_task_days/);
     }

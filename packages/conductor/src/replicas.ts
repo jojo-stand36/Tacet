@@ -2,12 +2,12 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   CONDUCTOR_LOCAL_EVENT_NAMESPACES,
+  DONE_STATES,
   EVENT_BATCH_MAX_BYTES,
   EventEnvelope,
   isForwardable,
   type Projection,
   TacetEventParams,
-  type TaskState,
   type TasksState,
   tasksProjection,
 } from '@tacet/core';
@@ -24,27 +24,50 @@ export type TakeResult =
   | { ok: true; stored: number; skipped: number }
   | { ok: false; violation: string };
 
-/** Task states a task does not leave (A2A's terminal states): the Mini-conductor's own set. */
-export const FINISHED_TASK_STATES: ReadonlySet<TaskState> = new Set([
-  'completed',
-  'failed',
-  'canceled',
-  'rejected',
-]);
-
 /**
- * When each task id of a replica last had an event (ms since the epoch, the envelope's `ts`): what
- * replica retention measures age by (#334). Any event that names the task counts, one the task
- * projection skips included. Folded in place, since only `liveReplay` holds a state of it.
+ * A value read only, all the way down: what callers get of a view folded in place and shared
+ * between them (#334), so a change to it is a compile error rather than a corrupt view.
  */
-const lastEventAt: Projection<Map<string, number>> = {
-  name: 'replica-task-last-event',
-  initial: () => new Map(),
+export type DeepReadonly<T> = T extends (...args: never[]) => unknown
+  ? T
+  : T extends ReadonlyMap<infer K, infer V>
+    ? ReadonlyMap<K, DeepReadonly<V>>
+    : T extends ReadonlySet<infer V>
+      ? ReadonlySet<DeepReadonly<V>>
+      : T extends object
+        ? { readonly [P in keyof T]: DeepReadonly<T[P]> }
+        : T;
+
+/** What replica retention measures and keeps by, per task id (#334). */
+export interface ReplicaTaskIndex {
+  /**
+   * When each task id last had an event (ms since the epoch, the envelope's `ts`). Any event that
+   * names the task counts, one the task projection skips included.
+   */
+  lastEventAt: Map<string, number>;
+  /**
+   * Every task id with a `task.created` envelope, whether or not this version can read it, with
+   * the `parentId` its data names if that is a string (best effort, for one it cannot read). A
+   * task created by a newer Mini-conductor is not in the tasks view, yet is no stray: its events
+   * are kept for a Conductor upgraded to read them (ADR-003 addendum on forwarding events, item 4).
+   */
+  created: Map<string, string | undefined>;
+}
+
+/** The replica's `ReplicaTaskIndex`. Folded in place, since only `liveReplay` holds a state of it. */
+const taskIndex: Projection<ReplicaTaskIndex> = {
+  name: 'replica-task-index',
+  initial: () => ({ lastEventAt: new Map(), created: new Map() }),
   apply(state, e) {
     if (e.taskId === undefined) return state;
     const at = Date.parse(e.ts);
-    if (!Number.isNaN(at) && at > (state.get(e.taskId) ?? Number.NEGATIVE_INFINITY)) {
-      state.set(e.taskId, at);
+    if (!Number.isNaN(at) && at > (state.lastEventAt.get(e.taskId) ?? Number.NEGATIVE_INFINITY)) {
+      state.lastEventAt.set(e.taskId, at);
+    }
+    if (e.type === 'task.created' && !state.created.has(e.taskId)) {
+      const data = e.data as { parentId?: unknown } | null | undefined;
+      const parent = typeof data === 'object' && data !== null ? data.parentId : undefined;
+      state.created.set(e.taskId, typeof parent === 'string' ? parent : undefined);
     }
     return state;
   },
@@ -53,17 +76,21 @@ const lastEventAt: Projection<Map<string, number>> = {
 /**
  * The task ids of a replica that retention may delete (#334): every task of a tree (a task, its
  * sub-tasks and its parent, as `task.created` links them) none of whose tasks is unfinished and
- * none of which had an event at or after `before` (ms); and the ids events name whose task the
- * replica does not have (no `task.created`), once their last event is as old. A tree with an
- * unfinished task is kept whole, so the tasks of unfinished work fold exactly as before: the task
- * projection folds each task from its own events only, and none of those goes.
+ * none of which had an event at or after `before` (ms); and the ids events name that have no
+ * `task.created` at all (the stragglers of a tree already pruned), once their last event is as
+ * old. A task whose `task.created` this version cannot read (a newer Mini-conductor's) counts as
+ * unfinished, so it and its tree are kept. A tree with an unfinished task is kept whole, so the
+ * tasks of unfinished work fold exactly as before: the task projection folds each task from its
+ * own events only, and none of those goes.
  */
 export function expiredTaskIds(
-  tasks: TasksState,
-  lastEvent: ReadonlyMap<string, number>,
+  tasks: DeepReadonly<TasksState>,
+  index: DeepReadonly<ReplicaTaskIndex>,
   before: number,
 ): string[] {
-  const old = (id: string) => (lastEvent.get(id) ?? Number.POSITIVE_INFINITY) < before;
+  const { lastEventAt, created } = index;
+  const old = (id: string) => (lastEventAt.get(id) ?? Number.POSITIVE_INFINITY) < before;
+  const known = (id: string) => tasks.tasks[id] !== undefined || created.has(id);
   // A tree is a connected part of the parent links: safe even if a log's links make a cycle.
   const links = new Map<string, string[]>();
   const link = (a: string, b: string) => {
@@ -74,16 +101,18 @@ export function expiredTaskIds(
     }
     l.push(b);
   };
-  for (const [id, view] of Object.entries(tasks.tasks)) {
-    const parent = view.task.parentId;
-    if (parent !== undefined && parent !== id && tasks.tasks[parent]) {
+  const ids = new Set([...Object.keys(tasks.tasks), ...created.keys()]);
+  for (const id of ids) {
+    const view = tasks.tasks[id];
+    const parent = view ? view.task.parentId : created.get(id);
+    if (parent !== undefined && parent !== id && known(parent)) {
       link(id, parent);
       link(parent, id);
     }
   }
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const start of Object.keys(tasks.tasks)) {
+  for (const start of ids) {
     if (seen.has(start)) continue;
     const tree: string[] = [];
     const todo = [start];
@@ -97,14 +126,15 @@ export function expiredTaskIds(
         }
       }
     }
+    // A task not in the view (its `task.created` unreadable here) is never finished.
     const done = tree.every((id) => {
       const view = tasks.tasks[id];
-      return view !== undefined && FINISHED_TASK_STATES.has(view.state) && old(id);
+      return view !== undefined && DONE_STATES.has(view.state) && old(id);
     });
     if (done) out.push(...tree);
   }
-  for (const id of lastEvent.keys()) {
-    if (!tasks.tasks[id] && old(id)) out.push(id);
+  for (const id of lastEventAt.keys()) {
+    if (!known(id) && old(id)) out.push(id);
   }
   return out;
 }
@@ -213,9 +243,9 @@ export function replicas(stateDir: string) {
     /**
      * The repo's tasks as its forwarded events have them, folded incrementally (#334): only the
      * events stored since the last call are read, and the whole replica again after retention
-     * deleted some. The state is shared by every caller: read it, never change it.
+     * deleted some. The state is shared by every caller, so it is typed read-only.
      */
-    tasks(repoId: string): TasksState | undefined {
+    tasks(repoId: string): DeepReadonly<TasksState> | undefined {
       if (!REPO_ID.test(repoId)) return undefined;
       if (!open.has(repoId) && !existsSync(join(dirOf(repoId), 'events.db'))) return undefined;
       return liveReplay(store(repoId), tasksProjection);
@@ -224,7 +254,8 @@ export function replicas(stateDir: string) {
     /**
      * Replica retention (#334): delete every event of the repo's finished task trees whose last
      * event is older than `before` (see `expiredTaskIds`), in one transaction. Returns how many
-     * events went. Never an event of a tree with unfinished work, nor one with no task.
+     * events went. Never an event of a tree with unfinished work, nor of a task this version
+     * cannot read, nor one with no task.
      */
     prune(repoId: string, before: Date): number {
       if (!REPO_ID.test(repoId)) return 0;
@@ -234,7 +265,7 @@ export function replicas(stateDir: string) {
       // gets a new event is never judged on the events before it.
       const ids = expiredTaskIds(
         liveReplay(s, tasksProjection),
-        liveReplay(s, lastEventAt),
+        liveReplay(s, taskIndex),
         before.getTime(),
       );
       return s.compactTasks(ids);

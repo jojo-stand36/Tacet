@@ -317,8 +317,9 @@ export const TacetConfig = z.strictObject({
         .number()
         .int()
         .min(0)
+        .max(36500)
         .describe(
-          "Days the Conductor's replicas keep a finished task tree after its last event; 0 keeps them forever",
+          "Days the Conductor's replicas keep a finished task tree after its last event (at most 36500); 0 keeps them forever",
         ),
     })
     .partial()
