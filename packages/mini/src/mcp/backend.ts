@@ -9,7 +9,8 @@ import {
 } from '@tacet/core';
 import type { EventStore, WorkerBinding } from '@tacet/core/node';
 import { budgetLeft, rootBudget } from '../gate/budget.js';
-import { rootTasks } from '../gate/gate.js';
+import { gateIndex, rootOfIn, rootTasks } from '../gate/gate.js';
+import { liveReplay } from '../gate/live.js';
 import type { DecisionSummary, ToolInput, ToolOutput } from './tools.js';
 
 /** A tool failure the worker should see (`isError`), with optional structured detail. */
@@ -217,19 +218,17 @@ export class EventLogBackend implements MiniBackend {
   #decisions(b: WorkerBinding): Decision[] {
     // Task decisions of any task with the same root task (a task's sub-tasks share them, ADR-004
     // A), plus repo-scope precedent from any task.
-    const rootOf = rootTasks(this.#o.store);
+    // From the incremental index (#342): only events appended since the last call are read.
+    const index = gateIndex(this.#o.store);
+    const rootOf = rootOfIn(index);
     const root = rootOf(b.taskId);
-    return this.#o.store
-      .query({ typePrefix: 'decision.recorded' })
-      .flatMap((e) => {
-        const d = Decision.safeParse(e.envelope.data);
-        return d.success ? [d.data] : [];
-      })
-      .filter((d) => d.scope === 'repo' || (d.taskId !== undefined && rootOf(d.taskId) === root));
+    return index.decisions.filter(
+      (d) => d.scope === 'repo' || (d.taskId !== undefined && rootOf(d.taskId) === root),
+    );
   }
 
   async readTask(b: WorkerBinding): Promise<ToolOutput<'read_task'>> {
-    const tasks = this.#o.store.replay(tasksProjection).tasks;
+    const tasks = liveReplay(this.#o.store, tasksProjection).tasks;
     const view = tasks[b.taskId];
     if (!view) throw new ToolError('your task is not known to this Mini-conductor');
     // Budgets are the root task's (the user's), and all its sub-tasks spend them (#347): a Worker

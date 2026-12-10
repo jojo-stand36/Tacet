@@ -4,6 +4,7 @@ import type { AsideUsage } from '../daemon/daemon.js';
 import type { EscalationGate } from '../mcp/backend.js';
 import { rootBudget } from './budget.js';
 import { effectiveAutonomy, findPrecedent, forUser, rootTasks } from './gate.js';
+import { liveReplay } from './live.js';
 import { type ReasonRequest, type ReasonResult, reasoningCandidates } from './reasoning.js';
 
 /** Runs a Mini-conductor session of its own for a task (`MiniConductor.aside`). */
@@ -92,7 +93,7 @@ export function escalationGate(o: EscalationGateOptions): EscalationGate {
     // Budgets are the root task's (the user's), and its sub-tasks spend them.
     const rootOf = rootTasks(o.store);
     const root = rootOf(b.taskId);
-    const tasks = o.store.replay(tasksProjection).tasks;
+    const tasks = liveReplay(o.store, tasksProjection).tasks;
     const rootView = tasks[root];
     const view = tasks[b.taskId];
     if (!rootView || !view) return undefined;

@@ -3,11 +3,13 @@ import {
   Decision,
   Escalation,
   lowerAutonomy,
+  type Projection,
   type TacetConfig,
   Task,
 } from '@tacet/core';
 import type { EventStore } from '@tacet/core/node';
 import type { EscalationGate } from '../mcp/backend.js';
+import { liveReplay } from './live.js';
 
 /**
  * The deterministic part of the escalation gate (#25, ADR-004 A, C, E): an exact precedent of the
@@ -88,6 +90,107 @@ export function alwaysAskMatch(
 }
 
 /**
+ * What the gate and the Worker tools read from the log, kept up to date incrementally (#342):
+ * each task's parent and root task autonomy (`task.created`), the escalations raised, and the
+ * Decisions recorded, with the Decisions superseded and the Worker questions by precedent key.
+ * Built by `liveReplay` from `gateIndexProjection`; read it, never change it.
+ */
+export interface GateIndex {
+  /** A task's `parentId`, by the last `task.created` that gave it one. */
+  parent: Map<string, string>;
+  /** A task's own `autonomy`, by its first `task.created` (filed under that task) that set one. */
+  autonomy: Map<string, AutonomyLevel>;
+  /** Escalations by id, the last `escalation.raised` of each. */
+  raised: Map<string, Escalation>;
+  /** Every Decision recorded, in log order. */
+  decisions: Decision[];
+  /** Ids of Decisions any Decision supersedes. */
+  superseded: Set<string>;
+  /** Positions in `decisions` of the user's Decisions that answer an escalation, by its id. */
+  answers: Map<string, number[]>;
+  /** A Worker question's precedent key, by escalation id (only Workers' own questions). */
+  keyOf: Map<string, string>;
+  /** Worker questions' escalation ids, by precedent key. */
+  byKey: Map<string, Set<string>>;
+}
+
+/** Whether `type` is `prefix` or a dotted sub-type of it, as `EventFilter.typePrefix` matches. */
+function isType(type: string, prefix: string): boolean {
+  return type === prefix || type.startsWith(`${prefix}.`);
+}
+
+/** Whether an escalation is a Worker's own question through `escalate` (ADR-004 A). */
+function workerQuestion(x: Escalation): boolean {
+  // A Worker's `escalate` sets no category and always names its session.
+  return x.category === undefined && x.sessionId !== undefined && x.proposedDecision === undefined;
+}
+
+/**
+ * The fold behind `GateIndex`. It changes its state in place, which is safe because only
+ * `liveReplay` holds one, and stays deterministic: the same events give the same index.
+ */
+export const gateIndexProjection: Projection<GateIndex> = {
+  name: 'gate-index',
+  initial: () => ({
+    parent: new Map(),
+    autonomy: new Map(),
+    raised: new Map(),
+    decisions: [],
+    superseded: new Set(),
+    answers: new Map(),
+    keyOf: new Map(),
+    byKey: new Map(),
+  }),
+  apply(s, e) {
+    if (isType(e.type, 'task.created')) {
+      const t = Task.safeParse(e.data);
+      if (!t.success) return s;
+      if (t.data.parentId !== undefined) s.parent.set(t.data.id, t.data.parentId);
+      if (e.taskId === t.data.id && t.data.autonomy !== undefined && !s.autonomy.has(t.data.id)) {
+        s.autonomy.set(t.data.id, t.data.autonomy);
+      }
+    } else if (isType(e.type, 'escalation.raised')) {
+      const x = Escalation.safeParse(e.data);
+      if (!x.success) return s;
+      s.raised.set(x.data.id, x.data);
+      const was = s.keyOf.get(x.data.id);
+      if (was !== undefined) {
+        s.byKey.get(was)?.delete(x.data.id);
+        s.keyOf.delete(x.data.id);
+      }
+      if (workerQuestion(x.data)) {
+        const key = precedentKey(x.data.question, x.data.options);
+        s.keyOf.set(x.data.id, key);
+        let ids = s.byKey.get(key);
+        if (!ids) {
+          ids = new Set();
+          s.byKey.set(key, ids);
+        }
+        ids.add(x.data.id);
+      }
+    } else if (isType(e.type, 'decision.recorded')) {
+      const d = Decision.safeParse(e.data);
+      if (!d.success) return s;
+      const at = s.decisions.push(d.data) - 1;
+      // Whoever supersedes a Decision: superseding only ever removes precedent, and a Worker
+      // cannot set `supersedes` through Tacet's tools.
+      if (d.data.supersedes !== undefined) s.superseded.add(d.data.supersedes);
+      if (d.data.source === 'user' && d.data.escalationId !== undefined) {
+        const list = s.answers.get(d.data.escalationId);
+        if (list) list.push(at);
+        else s.answers.set(d.data.escalationId, [at]);
+      }
+    }
+    return s;
+  },
+};
+
+/** The store's `GateIndex`, with the events appended since the last call folded in (#342). */
+export function gateIndex(store: EventStore): GateIndex {
+  return liveReplay(store, gateIndexProjection);
+}
+
+/**
  * The autonomy the gate works at for `taskId` (ADR-004 B): the config's (merged so that only the
  * user raises it), lowered by its root task's own `autonomy` when that is lower.
  */
@@ -97,23 +200,18 @@ export function effectiveAutonomy(
   taskId: string,
 ): AutonomyLevel {
   const configured: AutonomyLevel = config.escalation?.autonomy ?? 'medium';
-  const root = rootTasks(store)(taskId);
-  for (const e of store.query({ taskId: root, typePrefix: 'task.created' })) {
-    const t = Task.safeParse(e.envelope.data);
-    if (t.success && t.data.id === root && t.data.autonomy !== undefined) {
-      return lowerAutonomy(configured, t.data.autonomy);
-    }
-  }
-  return configured;
+  const own = gateIndex(store).autonomy.get(rootTasks(store)(taskId));
+  return own !== undefined ? lowerAutonomy(configured, own) : configured;
 }
 
 /** Each task's root: itself, or the top of its `parentId` chain, as `task.created` has it. */
 export function rootTasks(store: EventStore): (taskId: string) => string {
-  const parent = new Map<string, string>();
-  for (const e of store.query({ typePrefix: 'task.created' })) {
-    const t = Task.safeParse(e.envelope.data);
-    if (t.success && t.data.parentId !== undefined) parent.set(t.data.id, t.data.parentId);
-  }
+  return rootOfIn(gateIndex(store));
+}
+
+/** `rootTasks` over an index already read. */
+export function rootOfIn(index: GateIndex): (taskId: string) => string {
+  const { parent } = index;
   return (taskId) => {
     let at = taskId;
     // A cycle cannot come from Tacet's own writes; stop at one anyway.
@@ -141,7 +239,8 @@ export interface Precedent {
  * Only answers to questions Workers asked through `escalate` are precedent: never approval
  * requests (the user's verdict on a proposal) nor the Mini-conductor's own escalations (a blocked
  * Worker, a merge conflict), whose answers are about that situation, not a Worker's question. A
- * Decision of another repo never is (ADR-004 A).
+ * Decision of another repo never is (ADR-004 A). It looks only at the Decisions answering
+ * questions with the same key, from the incremental index (#342).
  */
 export function findPrecedent(
   store: EventStore,
@@ -149,40 +248,20 @@ export function findPrecedent(
   repo?: string,
 ): Precedent | undefined {
   if (escalation.taskId === undefined) return undefined;
-  const raised = new Map<string, Escalation>();
-  for (const e of store.query({ typePrefix: 'escalation.raised' })) {
-    const x = Escalation.safeParse(e.envelope.data);
-    if (x.success) raised.set(x.data.id, x.data);
-  }
-  const decisions: Decision[] = [];
-  const superseded = new Set<string>();
-  for (const e of store.query({ typePrefix: 'decision.recorded' })) {
-    const d = Decision.safeParse(e.envelope.data);
-    if (!d.success) continue;
-    decisions.push(d.data);
-    // Whoever supersedes a Decision: superseding only ever removes precedent, and a Worker
-    // cannot set `supersedes` through Tacet's tools.
-    if (d.data.supersedes !== undefined) superseded.add(d.data.supersedes);
-  }
-  const rootOf = rootTasks(store);
-  const root = rootOf(escalation.taskId);
+  const index = gateIndex(store);
   const key = precedentKey(escalation.question, escalation.options);
-  for (const d of decisions.reverse()) {
-    if (d.source !== 'user' || superseded.has(d.id) || d.escalationId === undefined) continue;
+  const asked = index.byKey.get(key);
+  if (!asked || asked.size === 0) return undefined;
+  // The user's answers to those questions, newest first, as the log has them.
+  const positions = [...asked].flatMap((id) => index.answers.get(id) ?? []).sort((a, b) => b - a);
+  const rootOf = rootOfIn(index);
+  const root = rootOf(escalation.taskId);
+  for (const at of positions) {
+    const d = index.decisions[at];
+    if (d === undefined || d.escalationId === undefined || index.superseded.has(d.id)) continue;
     if (repo !== undefined && d.repo !== undefined && d.repo !== repo) continue;
     const inScope = d.scope === 'repo' || (d.taskId !== undefined && rootOf(d.taskId) === root);
     if (!inScope) continue;
-    const asked = raised.get(d.escalationId);
-    // A Worker's `escalate` sets no category and always names its session.
-    if (
-      !asked ||
-      asked.category !== undefined ||
-      asked.sessionId === undefined ||
-      asked.proposedDecision !== undefined
-    ) {
-      continue;
-    }
-    if (precedentKey(asked.question, asked.options) !== key) continue;
     let answer = d.decision;
     if (escalation.options && escalation.options.length > 0) {
       const want = normalizeQuestion(d.decision);
@@ -190,7 +269,7 @@ export function findPrecedent(
       if (option === undefined) continue;
       answer = option;
     }
-    return { answer, decision: d, escalationId: asked.id };
+    return { answer, decision: d, escalationId: d.escalationId };
   }
   return undefined;
 }
@@ -216,8 +295,9 @@ export interface DeterministicGateOptions {
 /**
  * The escalation gate without a model (ADR-004): answers only with an exact precedent of the
  * user's, at every autonomy level and every urgency but `blocking`. `blocking` questions, approval
- * requests and `always_ask` matches are left to the user. It reads the log synchronously, so the
- * backend's time limit does not bound it; it yields once first, so the call is asynchronous.
+ * requests and `always_ask` matches are left to the user. It reads the log synchronously, which the
+ * backend's time limit cannot bound, so it reads only what was appended since its last call
+ * (#342); it yields once first, so the call is asynchronous.
  */
 export function deterministicGate(o: DeterministicGateOptions): EscalationGate {
   return async (escalation) => {
