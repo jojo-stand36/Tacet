@@ -8,6 +8,7 @@ import {
 } from '@tacet/core';
 import { type EventStore, openEventStore } from '@tacet/core/node';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { escalationGate } from './escalation-gate.js';
 import {
   deterministicGate,
   findPrecedent,
@@ -82,18 +83,25 @@ function decided(taskId: string, escalationId: string | undefined, decision: str
 }
 
 /** A store that counts the events its queries return, to show what a call reads. */
-function counting(s: EventStore): { store: EventStore; read: () => number } {
+function counting(s: EventStore): {
+  store: EventStore;
+  read: () => number;
+  seqs: () => number[];
+} {
   let n = 0;
+  let seen = new Set<number>();
   const wrapped: EventStore = {
     ...s,
     query: (filter) => {
       const r = s.query(filter);
       n += r.length;
+      for (const e of r) seen.add(e.seq);
       return r;
     },
     replay: <S>(p: Projection<S>, filter?: Parameters<EventStore['replay']>[1]) => {
       const r = s.query(filter);
       n += r.length;
+      for (const e of r) seen.add(e.seq);
       let state = p.initial();
       for (const e of r) state = p.apply(state, e.envelope);
       return state;
@@ -104,8 +112,10 @@ function counting(s: EventStore): { store: EventStore; read: () => number } {
     read: () => {
       const r = n;
       n = 0;
+      seen = new Set();
       return r;
     },
+    seqs: () => [...seen].sort((a, b) => a - b),
   };
 }
 
@@ -287,6 +297,96 @@ describe('the gate index (#342)', () => {
       }
     }
     expect(gateIndex(store).decisions.length).toBe(decisions.length);
+  });
+
+  it('takes a re-raised question and a superseding Decision into account on the next call', () => {
+    created('root');
+    const x = raised('root');
+    const first = decided('root', x.id, 'SQLite');
+    const ask = (question: string): Escalation => ({ ...x, id: newUlid(), question });
+    expect(findPrecedent(store, ask('Which database?'))?.decision.id).toBe(first);
+    // A newer user Decision supersedes it: no precedent left for that question.
+    decided('root', undefined, 'Postgres', { supersedes: first });
+    expect(findPrecedent(store, ask('Which database?'))).toBeUndefined();
+    const second = decided('root', x.id, 'Postgres');
+    expect(findPrecedent(store, ask('Which database?'))?.decision.id).toBe(second);
+    // The same escalation raised again under another question moves its answers with it.
+    append('root', 'escalation.raised', { ...x, question: 'Which cache?' });
+    expect(findPrecedent(store, ask('Which database?'))).toBeUndefined();
+    expect(findPrecedent(store, ask('Which cache?'))?.decision.id).toBe(second);
+    // And as the Mini-conductor's own escalation, it is no precedent at all.
+    append('root', 'escalation.raised', { ...x, question: 'Which cache?', category: 'blocked' });
+    expect(findPrecedent(store, ask('Which cache?'))).toBeUndefined();
+  });
+
+  it('reads only what was appended since its last call on the reasoning path too', async () => {
+    append('root', 'task.created', {
+      id: 'root',
+      goal: 'G',
+      acceptanceCriteria: ['A'],
+      createdAt: NOW,
+      budget: { usd: 10 },
+    });
+    created('root/1', 'root');
+    const batch: EventEnvelope[] = [];
+    for (let i = 0; i < 10_000; i++) {
+      batch.push(envelope('root', 'agent.status', { t: 'status', state: 'running' }));
+    }
+    store.append(batch);
+    const earlier = raised('root', { question: 'Which database engine to use here?' });
+    decided('root', earlier.id, 'SQLite for the database engine', { topic: 'database engine' });
+    const c = counting(store);
+    let reasoned = 0;
+    const gate = escalationGate({
+      store: c.store,
+      config: { escalation: { autonomy: 'high' }, budget: { per_task_usd: 5 } },
+      reasoner: {
+        reason: async () => {
+          reasoned++;
+          return {
+            verdict: {
+              verdict: 'answer',
+              answer: 'yes',
+              rationale: 'r',
+              cites: [],
+              alwaysAsk: false,
+            },
+            usage: { inputTokens: 1, outputTokens: 1 },
+          };
+        },
+      },
+      aside: async (_taskId, _label, fn) =>
+        fn({ marker: 'm', signal: new AbortController().signal, charge: () => {} }),
+      timeoutMs: () => 30_000,
+      budgetSpent: () => false,
+    });
+    const ask = (): Escalation => ({
+      id: newUlid(),
+      taskId: 'root/1',
+      sessionId: 'w',
+      question: 'Use the database engine cache?',
+      options: ['yes', 'no'],
+      urgency: 'normal',
+      blockedWorkers: 0,
+      status: 'pending',
+      createdAt: NOW,
+      reescalations: 0,
+    });
+    const binding = { workerSessionId: 'w', taskId: 'root/1' };
+    expect(await gate(ask(), binding)).toMatchObject({ source: 'mini', answer: 'yes' });
+    expect(c.read()).toBeGreaterThan(10_000);
+    append('root/1', 'agent.usage', {
+      t: 'usage',
+      source: 'reported',
+      inputTokens: 1,
+      outputTokens: 1,
+      costUsd: 1,
+    });
+    expect(await gate(ask(), binding)).toMatchObject({ source: 'mini', answer: 'yes' });
+    // The one new event, once for each index it is folded into, and nothing older.
+    expect(c.seqs()).toEqual([store.lastSeq()]);
+    expect(c.read()).toBeLessThanOrEqual(3);
+    expect(reasoned).toBe(2);
   });
 
   it('reads only what was appended since its last call, on a log of 100k events', async () => {

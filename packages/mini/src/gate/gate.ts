@@ -204,7 +204,10 @@ export function effectiveAutonomy(
   return own !== undefined ? lowerAutonomy(configured, own) : configured;
 }
 
-/** Each task's root: itself, or the top of its `parentId` chain, as `task.created` has it. */
+/**
+ * Each task's root: itself, or the top of its `parentId` chain, as `task.created` has it. The
+ * function reads the live index, so a task created after it was made is found too.
+ */
 export function rootTasks(store: EventStore): (taskId: string) => string {
   return rootOfIn(gateIndex(store));
 }

@@ -3737,6 +3737,44 @@ describe('budgets (#35)', () => {
     expect(ran).toBe(false);
   });
 
+  it('checks the caps for the gate from what was appended since the last check (#342)', async () => {
+    const seqs = new Set<number>();
+    const watched: EventStore = {
+      ...store,
+      query: (filter) => {
+        const r = store.query(filter);
+        for (const e of r) seqs.add(e.seq);
+        return r;
+      },
+      replay: (projection, filter) => {
+        let state = projection.initial();
+        for (const e of store.query(filter)) {
+          seqs.add(e.seq);
+          state = projection.apply(state, e.envelope);
+        }
+        return state;
+      },
+    };
+    const d = make({ store: watched, config: { ...CONFIG, budget: { per_day_usd: 100 } } });
+    await d.start();
+    const id = d.submit({ goal: 'g', acceptanceCriteria: ['ok'] });
+    expect(d.budgetSpent(id)).toBe(false);
+    const before = store.lastSeq();
+    store.append({
+      v: 1,
+      id: newUlid(),
+      ts: new Date().toISOString(),
+      source: { kind: 'mini', id: 'mini' },
+      taskId: id,
+      type: 'agent.usage',
+      data: { t: 'usage', source: 'reported', inputTokens: 1, outputTokens: 1, costUsd: 1 },
+    });
+    seqs.clear();
+    expect(d.budgetSpent(id)).toBe(false);
+    expect([...seqs].every((s) => s > before)).toBe(true);
+    expect(seqs.size).toBeGreaterThan(0);
+  });
+
   it('lets the month cap shape the session profile too (#356)', async () => {
     let first = true;
     fake = new ScriptedAdapter('fake', () => {
