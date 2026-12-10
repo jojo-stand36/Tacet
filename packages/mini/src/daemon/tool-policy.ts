@@ -211,9 +211,12 @@ export type ToolDecision =
  * Claude Code that walks links would need a walk here; `daemon-claude.test.ts` fails if the
  * pinned binary starts to.
  *
- * Known gap (#385): Glob drops a relative pattern's leading directories that repeat the end of
- * its search path (`path: src`, `src/secret*` lists `src/secret*`), which is not matched here yet;
- * it lists names only, and a Read of what it finds is decided on its own path.
+ * Glob also drops a relative pattern's leading directories, never its last segment, when they
+ * repeat the end of its absolute search path (or cwd) and are not real, non-symlink directories
+ * there (`O7o`/`D7o`: from `src`, `src/secret*` lists `secret*` in `src`, not `src/src/secret*`;
+ * from a checkout named `wt`, `wt/secrets/*` lists `secrets/*`). A search is matched on each such
+ * shorter pattern too, compared with the path as written and after symlinks, whether or not Glob
+ * drops it (#385).
  *
  * Checked when the request is decided, not when the tool runs: safe only while a Worker cannot
  * create a symlink or hard link between the two (no Bash, no link-making tool; #206). Revisit
@@ -310,6 +313,31 @@ export function decideToolRequest(req: ToolRequest, worktree: string): ToolDecis
   const real = inside(root, worktree, [...(base ? base.split(sep) : []), ...lead].join('/'), false);
   if (typeof real !== 'string') return refuse(`${name}: pattern directory cannot be checked`);
   const roots = [slash(real), ...from.map((r) => [r, ...lead].filter((x) => x !== '').join('/'))];
+  // Glob drops a pattern's leading directories when they repeat the end of its search path and
+  // are not real, non-symlink directories there, never the pattern's last segment (from `src`,
+  // `src/secret*` lists `secret*` in `src`; #385). It compares with the path as written, resolved
+  // against its cwd (the checkout's real path); the other spellings are kept as a superset, and a
+  // drop is matched whether or not it happens: more roots only add refusals.
+  const writtenBase = written.length ? (written[0] as string) : '';
+  const abs = [
+    ...new Set([worktree, root].flatMap((w) => [join(w, base), join(w, writtenBase)])),
+  ].map((a) => a.split(sep).filter((x) => x !== ''));
+  const allLiteral = pattern.split('/').filter((x) => x !== '.').length === lead.length;
+  for (let y = 1; y <= (allLiteral ? lead.length - 1 : lead.length); y++) {
+    const head = lead.slice(0, y);
+    if (!abs.some((a) => a.length >= y && head.every((seg, i) => seg === a[a.length - y + i]))) {
+      continue;
+    }
+    const rest = lead.slice(y);
+    const dropped = inside(
+      root,
+      worktree,
+      [...(base ? base.split(sep) : []), ...rest].join('/'),
+      false,
+    );
+    if (typeof dropped !== 'string') return refuse(`${name}: pattern directory cannot be checked`);
+    roots.push(slash(dropped), ...from.map((r) => [r, ...rest].filter((x) => x !== '').join('/')));
+  }
   return { allow: true, reason, paths: [], roots: [...new Set(roots)] };
 }
 
