@@ -349,4 +349,94 @@ describe('Mini-conductor with a real Claude Worker', () => {
     await daemon.stop();
     seeded.dispose();
   });
+
+  // Pins a vendor fact the policy relies on (#344, capability matrix): Claude Code's Grep and
+  // Glob do not walk a symlink below where they start, and Glob matches names case-sensitively.
+  // If a later Claude Code walks links, the secret shows up below and this test fails.
+  it("matches a real Worker's searches on where they start: links below are not walked (#344)", {
+    timeout: 180_000,
+  }, async () => {
+    await daemon?.stop();
+    const home = join(root, 'home');
+    let caseSensitive = true;
+    const seeded = new TempWorkspaces();
+    const create = seeded.create.bind(seeded);
+    seeded.create = async (id: string) => {
+      const w = await create(id);
+      mkdirSync(join(w.path, 'secrets'));
+      writeFileSync(join(w.path, 'secrets', 'key-344.txt'), 'needle\n');
+      mkdirSync(join(w.path, 'dir'));
+      writeFileSync(join(w.path, 'dir', 'plain-344.txt'), 'needle\n');
+      symlinkSync('../secrets', join(w.path, 'dir', 'l2'));
+      symlinkSync('../secrets/key-344.txt', join(w.path, 'dir', 'lf-344'));
+      symlinkSync('secrets', join(w.path, 'link'));
+      caseSensitive = !existsSync(join(w.path, 'LINK'));
+      return w;
+    };
+    const claude = new ClaudeSdkAdapter({
+      authRoute: 'api_key',
+      baseEnv: {
+        PATH: process.env.PATH,
+        HOME: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        ANTHROPIC_BASE_URL: api.url,
+        ANTHROPIC_API_KEY: 'placeholder-not-a-real-key',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      },
+      mcpConfigDir: join(root, 'run', 'mcp'),
+      fileToolsOnly: true,
+    });
+    daemon = new MiniConductor({
+      store,
+      config: {
+        tiers: { worker: { adapter: 'claude-sdk', model: 'claude-sonnet-5-5' } },
+        policies: [{ match: 'secrets/**', decision: 'deny', reason: 'keys stay local' }],
+      },
+      adapters: { 'claude-sdk': { adapter: claude, authRoute: 'api_key' } },
+      workspaces: seeded,
+      planner: new SingleStepPlanner(),
+      mcp: server,
+      lockPath: join(root, 'mini.lock'),
+      pollMs: 50,
+    });
+    await daemon.start();
+    const run = async (goal: string) => {
+      const id = daemon.submit({ goal, acceptanceCriteria: ['ok'] });
+      await expect
+        .poll(() => store.replay(tasksProjection).tasks[id]?.state, {
+          timeout: 90_000,
+          interval: 100,
+        })
+        .toMatch(/completed|failed/);
+      return `${id}/1`;
+    };
+    const decisions = (sub: string) =>
+      [
+        ...store.query({ taskId: sub, typePrefix: 'agent.approval.decision' }),
+        ...store.query({ taskId: sub, typePrefix: 'worker.approval' }),
+      ].map((e) => (e.envelope.data as { decision: string }).decision);
+    const toolResultText = () => api.requests.at(-1)?.raw ?? '';
+
+    // From `dir`, which holds links to `secrets`: allowed, and the tool reads only `dir`.
+    for (const goal of ['GREP_TOOL dir needle', 'GLOB_TOOL dir **/*']) {
+      const sub = await run(goal);
+      expect(decisions(sub), goal).toEqual(['allowed']);
+      expect(toolResultText(), goal).toContain('plain-344.txt');
+      expect(toolResultText(), goal).not.toContain('key-344.txt');
+      expect(toolResultText(), goal).not.toContain('lf-344');
+    }
+    // Started at the link, or from the whole checkout: the policy refuses it.
+    for (const goal of ['GREP_TOOL dir/l2 needle', 'GLOB_TOOL dir l2/*', 'GREP_TOOL . needle']) {
+      expect(decisions(await run(goal)), goal).toEqual(['refused']);
+      expect(toolResultText(), goal).not.toContain('key-344.txt');
+    }
+    // Another letter case: Glob compares names case-sensitively, so on a case-sensitive file
+    // system `LINK/*` reaches nothing, and Tacet, which resolves it as the file system does,
+    // finds no `LINK` either. A case-insensitive one resolves it to `secrets`, and refuses.
+    const upper = await run('GLOB_TOOL . LINK/*');
+    expect(decisions(upper)).toEqual([caseSensitive ? 'allowed' : 'refused']);
+    expect(toolResultText()).not.toContain('key-344.txt');
+    await daemon.stop();
+    seeded.dispose();
+  });
 });
