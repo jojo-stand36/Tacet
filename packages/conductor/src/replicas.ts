@@ -2,14 +2,16 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   CONDUCTOR_LOCAL_EVENT_NAMESPACES,
+  DONE_STATES,
   EVENT_BATCH_MAX_BYTES,
   EventEnvelope,
   isForwardable,
+  type Projection,
   TacetEventParams,
   type TasksState,
   tasksProjection,
 } from '@tacet/core';
-import { conductorStatePaths, type EventStore, openEventStore } from '@tacet/core/node';
+import { conductorStatePaths, type EventStore, liveReplay, openEventStore } from '@tacet/core/node';
 
 /** Where a replica stands: the Mini-conductor log it copies and the `seq` it has through. */
 export interface ReplicaCursor {
@@ -21,6 +23,121 @@ export interface ReplicaCursor {
 export type TakeResult =
   | { ok: true; stored: number; skipped: number }
   | { ok: false; violation: string };
+
+/**
+ * A value read only, all the way down: what callers get of a view folded in place and shared
+ * between them (#334), so a change to it is a compile error rather than a corrupt view.
+ */
+export type DeepReadonly<T> = T extends (...args: never[]) => unknown
+  ? T
+  : T extends ReadonlyMap<infer K, infer V>
+    ? ReadonlyMap<K, DeepReadonly<V>>
+    : T extends ReadonlySet<infer V>
+      ? ReadonlySet<DeepReadonly<V>>
+      : T extends object
+        ? { readonly [P in keyof T]: DeepReadonly<T[P]> }
+        : T;
+
+/** What replica retention measures and keeps by, per task id (#334). */
+export interface ReplicaTaskIndex {
+  /**
+   * When each task id last had an event (ms since the epoch, the envelope's `ts`). Any event that
+   * names the task counts, one the task projection skips included.
+   */
+  lastEventAt: Map<string, number>;
+  /**
+   * Every task id with a `task.created` envelope, whether or not this version can read it, with
+   * the `parentId` its data names if that is a string (best effort, for one it cannot read). A
+   * task created by a newer Mini-conductor is not in the tasks view, yet is no stray: its events
+   * are kept for a Conductor upgraded to read them (ADR-003 addendum on forwarding events, item 4).
+   */
+  created: Map<string, string | undefined>;
+}
+
+/** The replica's `ReplicaTaskIndex`. Folded in place, since only `liveReplay` holds a state of it. */
+const taskIndex: Projection<ReplicaTaskIndex> = {
+  name: 'replica-task-index',
+  initial: () => ({ lastEventAt: new Map(), created: new Map() }),
+  apply(state, e) {
+    if (e.taskId === undefined) return state;
+    const at = Date.parse(e.ts);
+    if (!Number.isNaN(at) && at > (state.lastEventAt.get(e.taskId) ?? Number.NEGATIVE_INFINITY)) {
+      state.lastEventAt.set(e.taskId, at);
+    }
+    if (e.type === 'task.created' && !state.created.has(e.taskId)) {
+      const data = e.data as { parentId?: unknown } | null | undefined;
+      const parent = typeof data === 'object' && data !== null ? data.parentId : undefined;
+      state.created.set(e.taskId, typeof parent === 'string' ? parent : undefined);
+    }
+    return state;
+  },
+};
+
+/**
+ * The task ids of a replica that retention may delete (#334): every task of a tree (a task, its
+ * sub-tasks and its parent, as `task.created` links them) none of whose tasks is unfinished and
+ * none of which had an event at or after `before` (ms); and the ids events name that have no
+ * `task.created` at all (the stragglers of a tree already pruned), once their last event is as
+ * old. A task whose `task.created` this version cannot read (a newer Mini-conductor's) counts as
+ * unfinished, so it and its tree are kept. A tree with an unfinished task is kept whole, so the
+ * tasks of unfinished work fold exactly as before: the task projection folds each task from its
+ * own events only, and none of those goes.
+ */
+export function expiredTaskIds(
+  tasks: DeepReadonly<TasksState>,
+  index: DeepReadonly<ReplicaTaskIndex>,
+  before: number,
+): string[] {
+  const { lastEventAt, created } = index;
+  const old = (id: string) => (lastEventAt.get(id) ?? Number.POSITIVE_INFINITY) < before;
+  const known = (id: string) => tasks.tasks[id] !== undefined || created.has(id);
+  // A tree is a connected part of the parent links: safe even if a log's links make a cycle.
+  const links = new Map<string, string[]>();
+  const link = (a: string, b: string) => {
+    let l = links.get(a);
+    if (!l) {
+      l = [];
+      links.set(a, l);
+    }
+    l.push(b);
+  };
+  const ids = new Set([...Object.keys(tasks.tasks), ...created.keys()]);
+  for (const id of ids) {
+    const view = tasks.tasks[id];
+    const parent = view ? view.task.parentId : created.get(id);
+    if (parent !== undefined && parent !== id && known(parent)) {
+      link(id, parent);
+      link(parent, id);
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const start of ids) {
+    if (seen.has(start)) continue;
+    const tree: string[] = [];
+    const todo = [start];
+    seen.add(start);
+    for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
+      tree.push(id);
+      for (const next of links.get(id) ?? []) {
+        if (!seen.has(next)) {
+          seen.add(next);
+          todo.push(next);
+        }
+      }
+    }
+    // A task not in the view (its `task.created` unreadable here) is never finished.
+    const done = tree.every((id) => {
+      const view = tasks.tasks[id];
+      return view !== undefined && DONE_STATES.has(view.state) && old(id);
+    });
+    if (done) out.push(...tree);
+  }
+  for (const id of lastEventAt.keys()) {
+    if (!known(id) && old(id)) out.push(id);
+  }
+  return out;
+}
 
 const CURSOR = 'x.cursor';
 const REGISTRATION = 'x.registration';
@@ -123,11 +240,35 @@ export function replicas(stateDir: string) {
       return store(repoId).meta(REGISTRATION);
     },
 
-    /** The repo's tasks as its forwarded events have them. */
-    tasks(repoId: string): TasksState | undefined {
+    /**
+     * The repo's tasks as its forwarded events have them, folded incrementally (#334): only the
+     * events stored since the last call are read, and the whole replica again after retention
+     * deleted some. The state is shared by every caller, so it is typed read-only.
+     */
+    tasks(repoId: string): DeepReadonly<TasksState> | undefined {
       if (!REPO_ID.test(repoId)) return undefined;
       if (!open.has(repoId) && !existsSync(join(dirOf(repoId), 'events.db'))) return undefined;
-      return store(repoId).replay(tasksProjection);
+      return liveReplay(store(repoId), tasksProjection);
+    },
+
+    /**
+     * Replica retention (#334): delete every event of the repo's finished task trees whose last
+     * event is older than `before` (see `expiredTaskIds`), in one transaction. Returns how many
+     * events went. Never an event of a tree with unfinished work, nor of a task this version
+     * cannot read, nor one with no task.
+     */
+    prune(repoId: string, before: Date): number {
+      if (!REPO_ID.test(repoId)) return 0;
+      if (!open.has(repoId) && !existsSync(join(dirOf(repoId), 'events.db'))) return 0;
+      const s = store(repoId);
+      // Synchronous from the fold to the delete: no batch is taken in between, so a task that
+      // gets a new event is never judged on the events before it.
+      const ids = expiredTaskIds(
+        liveReplay(s, tasksProjection),
+        liveReplay(s, taskIndex),
+        before.getTime(),
+      );
+      return s.compactTasks(ids);
     },
 
     /** Repo ids with a replica on disk. */

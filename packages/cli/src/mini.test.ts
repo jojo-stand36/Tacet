@@ -11,10 +11,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MINI_EXIT_UNFINISHED } from '@tacet/conductor';
-import { newUlid } from '@tacet/core';
+import { MINI_EXIT_UNFINISHED, replicaDir } from '@tacet/conductor';
+import { newUlid, registryProjection } from '@tacet/core';
 import {
   conductorRuntimePath,
+  conductorStatePaths,
   miniRuntimePath,
   openEventStore,
   repoStatePaths,
@@ -196,5 +197,63 @@ describe('tacet mini and conductor.autostart', () => {
     expect(readFileSync(log, 'utf8')).toBe('');
     again.abort();
     await up2;
+  });
+  it("prunes the Conductor's replicas at start by the user's conductor.finished_task_days (#334)", async () => {
+    await tacet(['up', '--add', repo]);
+    const repoId = repoStatePaths(repo).repoId;
+    const conductorLog = openEventStore(conductorStatePaths(state).events, { readonly: true });
+    const registration = conductorLog.replay(registryProjection).repos[repoId]?.registration;
+    conductorLog.close();
+    expect(registration).toBeDefined();
+    // A replica as the Conductor keeps it, with a task finished 100 days ago and one still open.
+    const dir = replicaDir(state, repoId);
+    mkdirSync(dir, { recursive: true });
+    const old = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    const event = (taskId: string, type: string, data: unknown) => ({
+      v: 1,
+      id: newUlid(),
+      ts: old,
+      source: { kind: 'mini', id: 'standalone' },
+      repo: repoId,
+      taskId,
+      type,
+      data,
+    });
+    const task = (id: string) => ({ id, goal: 'g', acceptanceCriteria: ['ok'], createdAt: old });
+    const replica = openEventStore(join(dir, 'events.db'));
+    replica.append(
+      [
+        event('done', 'task.created', task('done')),
+        event('done', 'task.status', { state: 'completed' }),
+        event('open', 'task.created', task('open')),
+      ],
+      { meta: { 'x.registration': registration as string } },
+    );
+    replica.close();
+    const tasksLeft = () => {
+      const r = openEventStore(join(dir, 'events.db'), { readonly: true });
+      try {
+        return [...new Set(r.query({}).map((e) => e.envelope.taskId))].sort();
+      } finally {
+        r.close();
+      }
+    };
+    // Started and stopped at once: retention runs as the Conductor starts.
+    const upOnce = async (conductor: string) => {
+      writeFileSync(
+        join(userDir(), 'config.yaml'),
+        `events: { state_dir: ${JSON.stringify(state)} }\n${conductor}`,
+      );
+      const stop = new AbortController();
+      stop.abort();
+      expect((await tacet(['up'], { signal: stop.signal })).code).toBe(0);
+    };
+    await upOnce('conductor: { finished_task_days: 0 }\n');
+    expect(tasksLeft()).toEqual(['done', 'open']);
+    await upOnce('conductor: { finished_task_days: 200 }\n');
+    expect(tasksLeft()).toEqual(['done', 'open']);
+    // The default, 30 days.
+    await upOnce('');
+    expect(tasksLeft()).toEqual(['open']);
   });
 });

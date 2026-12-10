@@ -4,6 +4,7 @@ import {
   type A2AListTasksRequest,
   A2AListTasksResponse,
   A2ATask,
+  DEFAULT_CONFIG,
   type EventEnvelope,
   EventResumeResult,
   newUlid,
@@ -33,7 +34,7 @@ import {
   takeProcessLock,
   writeRuntimeFile,
 } from '@tacet/core/node';
-import { replicas } from './replicas.js';
+import { type DeepReadonly, replicas } from './replicas.js';
 
 export interface StartConductorOptions {
   /** The user layer's resolved `events.state_dir`: the Conductor's log goes under it. */
@@ -55,7 +56,28 @@ export interface StartConductorOptions {
   syncIntervalMs?: number;
   /** Start Mini-conductors for registered repos (`conductor.autostart`, off by default). */
   autostart?: AutostartOptions;
+  /** Replica retention (#334, `conductor.finished_task_days`): see `ReplicaRetentionOptions`. */
+  retention?: ReplicaRetentionOptions;
 }
+
+/**
+ * Retention for the replicas of forwarded events (#334): at start, and every `intervalMs`, each
+ * replica deletes the events of its finished task trees whose last event is over
+ * `finishedTaskDays` days old (by the Conductor's clock, `now`). Unfinished work is never pruned.
+ */
+export interface ReplicaRetentionOptions {
+  /** Default 30 (`conductor.finished_task_days`); 0 keeps finished tasks forever. */
+  finishedTaskDays?: number;
+  /**
+   * How often retention runs, in ms. Default 3600000 (hourly). At least 1000: `startConductor`
+   * rejects a smaller or non-finite value (a `RangeError`), since each run folds every replica.
+   */
+  intervalMs?: number;
+}
+
+const DAY_MS = 86_400_000;
+/** The shortest `retention.intervalMs` taken. */
+export const MIN_RETENTION_INTERVAL_MS = 1000;
 
 export { MINI_EXIT_UNFINISHED } from '@tacet/core/node';
 
@@ -96,8 +118,13 @@ export interface Conductor {
    * tasks. Undefined when none is connected.
    */
   mini(repoId: string): MiniLink | undefined;
-  /** A registered repo's tasks as its forwarded events have them (#24), or undefined. */
-  tasks(repoId: string): TasksState | undefined;
+  /**
+   * A registered repo's tasks as its forwarded events have them (#24), or undefined. Folded
+   * incrementally (#334): a call reads only the events forwarded since the last. The state is
+   * shared between calls, so it is typed read-only. A finished task tree may be gone after
+   * retention (`retention`).
+   */
+  tasks(repoId: string): DeepReadonly<TasksState> | undefined;
   /** Stop: drop the connections (recorded as closed), remove the runtime file, free the lock. */
   close(): Promise<void>;
 }
@@ -134,6 +161,13 @@ interface Live {
  * (`registry.repo_added`, written by `tacet up --add`), never a hello.
  */
 export async function startConductor(o: StartConductorOptions): Promise<Conductor> {
+  const retainEvery = o.retention?.intervalMs ?? 3_600_000;
+  // Checked before anything is taken: a bad option is the caller's error, not a half start.
+  if (!Number.isFinite(retainEvery) || retainEvery < MIN_RETENTION_INTERVAL_MS) {
+    throw new RangeError(
+      `retention.intervalMs must be a finite number of at least ${MIN_RETENTION_INTERVAL_MS} ms`,
+    );
+  }
   const paths = conductorStatePaths(o.stateDir);
   // One per user: a lock beside the runtime file every Mini-conductor reads, whatever state dir a
   // Conductor uses, and one beside its log.
@@ -155,6 +189,11 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
   };
   let store: EventStore | undefined;
   let server: RpcServer | undefined;
+  // Cleared by `close`, or by the catch below if the start fails after they are set.
+  let beat: ReturnType<typeof setInterval> | undefined;
+  let syncing: ReturnType<typeof setInterval> | undefined;
+  let retaining: ReturnType<typeof setInterval> | undefined;
+  let replicasOpen: ReturnType<typeof replicas> | undefined;
   try {
     store = openEventStore(paths.events);
     const log = store;
@@ -202,6 +241,7 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
     const live = new Map<string, Live>();
     // Forwarded events (#24): a replica per registered repo.
     const copies = replicas(o.stateDir);
+    replicasOpen = copies;
     const bySession = new Map<string, Live>();
     /** Drop a resumed (or resuming) connection: its Mini-conductor redials and resumes afresh. */
     const drop = (entry: Live, code: number, reason: string) => {
@@ -416,7 +456,7 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
 
     // Liveness (#23): WebSocket pings, never a JSON-RPC method.
     const interval = o.pingIntervalMs ?? 10_000;
-    const beat = setInterval(() => {
+    beat = setInterval(() => {
       for (const entry of live.values()) {
         // Answered within half the interval, so pings never overlap.
         void entry.conn.ping(Math.max(1, Math.floor(interval / 2))).then((ok) => {
@@ -433,7 +473,7 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
       }
     }, interval);
     beat.unref();
-    const syncing = setInterval(() => {
+    syncing = setInterval(() => {
       try {
         sync();
       } catch (err) {
@@ -442,6 +482,31 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
     }, o.syncIntervalMs ?? 2000);
     syncing.unref();
     sync();
+
+    // Replica retention (#334): at start, after `sync` dropped replicas of repos gone, then hourly.
+    const keepDays = o.retention?.finishedTaskDays ?? DEFAULT_CONFIG.conductor.finished_task_days;
+    const retain = () => {
+      if (keepDays <= 0 || closing) return;
+      const before = new Date(now().getTime() - keepDays * DAY_MS);
+      let repoIds: string[];
+      try {
+        repoIds = copies.list();
+      } catch (err) {
+        report(err);
+        return;
+      }
+      for (const repoId of repoIds) {
+        try {
+          copies.prune(repoId, before);
+        } catch (err) {
+          // Its events stay, for the next run: a busy or full disk never takes the daemon down.
+          report(err);
+        }
+      }
+    };
+    retain();
+    retaining = setInterval(retain, retainEvery);
+    retaining.unref();
 
     if (o.autostart) auto = autostarter(o.autostart, registry, live, report);
 
@@ -458,6 +523,7 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
         closed ??= (async () => {
           clearInterval(beat);
           clearInterval(syncing);
+          clearInterval(retaining);
           auto?.stop();
           closing = true;
           try {
@@ -488,7 +554,11 @@ export async function startConductor(o: StartConductorOptions): Promise<Conducto
       },
     };
   } catch (err) {
+    clearInterval(beat);
+    clearInterval(syncing);
+    clearInterval(retaining);
     await server?.close();
+    replicasOpen?.close();
     store?.close();
     releaseLocks();
     throw err;
