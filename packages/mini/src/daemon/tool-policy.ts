@@ -211,6 +211,9 @@ export type ToolDecision =
  * Claude Code that walks links would need a walk here; `daemon-claude.test.ts` fails if the
  * pinned binary starts to.
  *
+ * A Glob pattern that starts with `!` is an exclude to ripgrep (`!nothing/*` lists everything
+ * below the start), so it is matched on its whole start (#387).
+ *
  * Known gap (#385): Glob drops a relative pattern's leading directories that repeat the end of
  * its search path (`path: src`, `src/secret*` lists `src/secret*`), which is not matched here yet;
  * it lists names only, and a Read of what it finds is decided on its own path.
@@ -297,8 +300,10 @@ export function decideToolRequest(req: ToolRequest, worktree: string): ToolDecis
   const from = both.length ? both : [''];
   const pattern =
     typeof fields.pattern === 'string' && spec.globs.includes('pattern') ? fields.pattern : '';
+  // ripgrep reads a pattern that starts with `!` as an exclude (`!nothing/*` lists everything),
+  // so such a search is matched on its whole start (#387); `./!x` is an ordinary name to it.
   const lead: string[] = [];
-  for (const seg of pattern.split('/')) {
+  for (const seg of pattern.startsWith('!') ? [] : pattern.split('/')) {
     if (seg === '.') continue;
     if (seg === '' || /[*?[\]]/.test(seg)) break;
     lead.push(seg);
