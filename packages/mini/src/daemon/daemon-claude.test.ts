@@ -426,16 +426,20 @@ describe('Mini-conductor with a real Claude Worker', () => {
       expect(toolResultText(), goal).not.toContain('lf-344');
     }
     // Started at the link, or from the whole checkout: the policy refuses it.
-    // A leading `!` is an exclude to ripgrep, so `!nothing/*` would list everything (#387).
+    // Read as gitignore lines, `!nothing/*` and `#nothing/*` would list the key (#387).
     for (const goal of [
       'GREP_TOOL dir/l2 needle',
       'GLOB_TOOL dir l2/*',
       'GREP_TOOL . needle',
       'GLOB_TOOL . !nothing/*',
+      'GLOB_TOOL . #nothing/*',
     ]) {
       expect(decisions(await run(goal)), goal).toEqual(['refused']);
       expect(toolResultText(), goal).not.toContain('key-344.txt');
     }
+    // A name with no `/` matches at any depth, so `key-344.txt` would list `secrets/key-344.txt`;
+    // the goal itself names the file, so only the decision is checked.
+    expect(decisions(await run('GLOB_TOOL . key-344.txt'))).toEqual(['refused']);
     // Another letter case: Glob compares names case-sensitively, so on a case-sensitive file
     // system `LINK/*` reaches nothing, and Tacet, which resolves it as the file system does,
     // finds no `LINK` either. A case-insensitive one resolves it to `secrets`, and refuses.

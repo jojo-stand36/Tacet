@@ -211,8 +211,10 @@ export type ToolDecision =
  * Claude Code that walks links would need a walk here; `daemon-claude.test.ts` fails if the
  * pinned binary starts to.
  *
- * A Glob pattern that starts with `!` is an exclude to ripgrep (`!nothing/*` lists everything
- * below the start), so it is matched on its whole start (#387).
+ * Glob's pattern is read by ripgrep as a gitignore line: a leading `!` is an exclude and a leading
+ * `#` a comment (`!nothing/*` and `#x` list everything below the start), and a pattern without a
+ * `/` inside matches at any depth (`key.txt` lists `secrets/key.txt`). Those are matched on their
+ * whole start (#387).
  *
  * Known gap (#385): Glob drops a relative pattern's leading directories that repeat the end of
  * its search path (`path: src`, `src/secret*` lists `src/secret*`), which is not matched here yet;
@@ -300,10 +302,13 @@ export function decideToolRequest(req: ToolRequest, worktree: string): ToolDecis
   const from = both.length ? both : [''];
   const pattern =
     typeof fields.pattern === 'string' && spec.globs.includes('pattern') ? fields.pattern : '';
-  // ripgrep reads a pattern that starts with `!` as an exclude (`!nothing/*` lists everything),
-  // so such a search is matched on its whole start (#387); `./!x` is an ordinary name to it.
+  // ripgrep reads the pattern as a gitignore line (#387): a leading `!` is an exclude and a
+  // leading `#` a comment, so `!nothing/*` and `#x` list everything, and a pattern with no `/`
+  // but a trailing one matches at any depth (`key.txt` lists `secrets/key.txt`). Those are matched
+  // on their whole start; only a pattern with a `/` inside is anchored where it starts.
+  const anchored = !/^[!#]/.test(pattern) && pattern.replace(/\/+$/, '').includes('/');
   const lead: string[] = [];
-  for (const seg of pattern.startsWith('!') ? [] : pattern.split('/')) {
+  for (const seg of anchored ? pattern.split('/') : []) {
     if (seg === '.') continue;
     if (seg === '' || /[*?[\]]/.test(seg)) break;
     lead.push(seg);
