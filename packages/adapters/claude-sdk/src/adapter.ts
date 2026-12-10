@@ -1012,7 +1012,6 @@ export class ClaudeSdkAdapter implements AgentAdapter {
   }
 }
 
-/** Refuse the 1M window for models the SDK does not document it for. */
 /**
  * Of a call's `cacheWrite` cache writes, those with a 1-hour lifetime: `usage.cache_creation`
  * `{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` (`@anthropic-ai/sdk` 1.6.0
@@ -1023,9 +1022,12 @@ function oneHourWrites(
   cacheWrite: number,
 ): number {
   const h = split?.ephemeral_1h_input_tokens;
-  return typeof h === 'number' && Number.isFinite(h) ? Math.min(Math.max(h, 0), cacheWrite) : 0;
+  return typeof h === 'number' && Number.isSafeInteger(h)
+    ? Math.min(Math.max(h, 0), cacheWrite)
+    : 0;
 }
 
+/** Refuse the 1M window for models the SDK does not document it for. */
 function check1m(model: string | undefined): void {
   if (!model || !CONTEXT_1M_MODELS.test(model)) {
     throw new ProfileRefusedError(
