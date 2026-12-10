@@ -155,6 +155,7 @@ Global conductor, multi-repo registry, decision inbox, summary packets.
 - [ ] **Expose mini-conductor as an ACP agent (use from Zed/JetBrains/Neovim)** — `feature` `P2` `claude`
 - [ ] **Summary packets (no transcripts upward)** — `feature` `P1` `either`
 - [ ] **Tasks down the Conductor link: create tasks and answer escalations** — `feature` `P1` `claude + human`
+- [ ] **Tool policies: Glob patterns whose leading directories repeat the end of their path** — `feature` `P2` `claude`
 - [ ] **Tool policies: searches that walk through symlinks below their start** — `feature` `P2` `claude`
 - [ ] **Tool policy for Gemini CLI's tool names, so acp:gemini Workers can edit code** — `feature` `claude`
 - [ ] **UI custom event schemas (tacet.usage, tacet.escalation, tacet.decision, tacet.budget)** — `feature` `P2` `either`
