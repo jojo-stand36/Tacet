@@ -426,7 +426,13 @@ describe('Mini-conductor with a real Claude Worker', () => {
       expect(toolResultText(), goal).not.toContain('lf-344');
     }
     // Started at the link, or from the whole checkout: the policy refuses it.
-    for (const goal of ['GREP_TOOL dir/l2 needle', 'GLOB_TOOL dir l2/*', 'GREP_TOOL . needle']) {
+    // A leading `!` is an exclude to ripgrep, so `!nothing/*` would list everything (#387).
+    for (const goal of [
+      'GREP_TOOL dir/l2 needle',
+      'GLOB_TOOL dir l2/*',
+      'GREP_TOOL . needle',
+      'GLOB_TOOL . !nothing/*',
+    ]) {
       expect(decisions(await run(goal)), goal).toEqual(['refused']);
       expect(toolResultText(), goal).not.toContain('key-344.txt');
     }
