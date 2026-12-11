@@ -51,6 +51,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **Browser session via hello frame instead of cookie (ADR-003 §3.4 addendum)** — `feature` `P0` `claude`
 - [ ] **CLI: tacet run / status / attach / logs (standalone mode)** — `feature` `P1` `claude`
 - [ ] **Cap or rotate the background run's log (tacet run --detach)** — `chore` `P3` `either`
+- [ ] **Check how far Claude's sandbox lets a Worker's commands write under the scrub, and narrow it to the checkout** — `spike` `P1` `claude + human`
 - [ ] **Chore: fail CI when capability matrix dates are stale for active surfaces** — `chore` `P2` `claude`
 - [ ] **Claude SDK adapter: keep Worker transcripts out of the user's ~/.claude and discard them** — `feature` `P2` `claude`
 - [ ] **Claude SDK sessions load the checkout's .claude settings and hooks: set settingSources: []** — `feature` `P0` `claude`
@@ -98,6 +99,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **ReDoS: quadratic fence-stripping regex on reviewer and planner replies** — `feature` `P1` `claude`
 - [ ] **Record Mini-conductor maintenance failures as events, and stop re-checking kept checkouts** — `feature` `P2` `claude`
 - [ ] **Record crash-placeholder cleanup failures as maintenance problems** — `chore` `P3` `claude`
+- [ ] **Remove the sandbox mount points Claude Code leaves when it dies mid-command** — `feature` `P2` `claude`
 - [ ] **Remove worktrees automatically once their task's work is merged (setting)** — `feature` `P2` `claude`
 - [ ] **Resolve keychain secret references in config** — `feature` `P2` `claude`
 - [ ] **Resolve open questions when a task is canceled** — `feature` `P2` `either`
