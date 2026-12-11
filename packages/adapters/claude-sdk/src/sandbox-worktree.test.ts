@@ -423,7 +423,8 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           // A pid that is certainly gone: a child that ran and was reaped.
           owner.host = spawnSync(process.execPath, ['-e', '']).pid as number;
           writeFileSync(record, JSON.stringify(owner));
-          // A host whose open-file check counts every such lock as open keeps it (and says why).
+          // A host whose open-file check counts every such lock as open keeps it (and says why;
+          // never in CI on Linux, where `openCheckBlocker` throws).
           const blocked = openCheckBlocker();
           expect(sweepClaudeTmpdirs(short, home)).toBe(1);
           expect(readdirSync(short)).toEqual([]);

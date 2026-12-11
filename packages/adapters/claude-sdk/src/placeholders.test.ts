@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   chownSync,
@@ -856,8 +856,9 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
   /**
    * Removes `lock` with the live open-file check (`remove`, returning what it removed), and
    * expects it removed, unless this host's check counts every such lock as open
-   * (`openCheckBlocker`: off Linux, or an unreadable process of this user's it can't explain):
-   * then expects it kept, says why on stderr, and returns true.
+   * (`openCheckBlocker`: off Linux, or an unreadable process of this user's it can't explain,
+   * never in CI on Linux, where it throws): then expects it kept, says why on stderr, and returns
+   * true.
    */
   const keptHere = (lock: string, remove: () => string[]): boolean => {
     const blocked = openCheckBlocker();
@@ -978,6 +979,95 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       expect(existsSync(lock)).toBe(false);
     }
   });
+
+  it("keeps it while the repo's `config` has no write bit: git gives its lock that mode", () => {
+    const { repo } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const config = join(gitDir, 'config');
+    const lock = leaveLock(gitDir);
+    for (const mode of [0o444, 0o400, 0o555, 0o000]) {
+      chmodSync(config, mode);
+      // Kept before any process is asked about.
+      expect(
+        removeSandboxConfigLock(gitDir, none(), () => expect.fail('asked')),
+        `${mode}`,
+      ).toBe('kept');
+      expect(existsSync(lock)).toBe(true);
+    }
+    // Any write bit, or no `config` at all: the other rules decide.
+    chmodSync(config, 0o644);
+    expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('removed');
+    leaveLock(gitDir);
+    rmSync(config);
+    expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('removed');
+    // A link, by `lstat`: git takes its lock beside the link's target, not here.
+    writeFileSync(join(root, 'target'), '');
+    chmodSync(join(root, 'target'), 0o444);
+    symlinkSync(join(root, 'target'), config);
+    leaveLock(gitDir);
+    expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('removed');
+  });
+
+  it("keeps a live git's lock in a repo whose `config` has no write bit, under the normal umask (real git)", async (ctx) => {
+    // `git config` takes `config.lock` (0666 less the umask), reads `config`, then `chmod`s the
+    // lock to the config's mode before it writes it: `strace` delays the return of that `chmod`,
+    // holding git with its lock 0444 and empty.
+    if (process.platform !== 'linux') ctx.skip();
+    if (spawnSync('strace', ['-V'], { stdio: 'ignore' }).status !== 0) ctx.skip();
+    const { repo } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    chmodSync(join(gitDir, 'config'), 0o444);
+    const lock = join(gitDir, 'config.lock');
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const chmods = '/^(chmod|fchmodat2?)$';
+    const git = spawn(
+      'strace',
+      [
+        '-qq',
+        '-o',
+        '/dev/null',
+        '-e',
+        `trace=${chmods}`,
+        '-e',
+        `inject=${chmods}:delay_exit=2000000`,
+        'git',
+        '-C',
+        repo,
+        'config',
+        'tacet.test',
+        '1',
+      ],
+      { env, stdio: 'ignore' },
+    );
+    const ended = new Promise<void>((done) => git.once('exit', () => done()));
+    const held = () => {
+      try {
+        return (lstatSync(lock).mode & 0o777) === 0o444;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      const until = Date.now() + 10_000;
+      while (!held() && git.exitCode === null && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      // No `strace` that may trace here (ptrace denied, say): nothing to see.
+      if (!held()) ctx.skip();
+      expect(lstatSync(lock).size).toBe(0);
+      // Mode and size alone would take it for the sandbox's, and so would an open-file check
+      // that can't see git: the `config` rule keeps it by itself.
+      expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('kept');
+      expect(removeSandboxConfigLock(gitDir, none())).toBe('kept');
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      await ended;
+    }
+    expect(existsSync(lock)).toBe(false);
+    expect(execFileSync('git', ['-C', repo, 'config', 'tacet.test'], { env }).toString()).toBe(
+      '1\n',
+    );
+  }, 20_000);
 
   it('keeps one that some process has open, or when that cannot be told', () => {
     const { repo } = gitRepo(root);
@@ -1188,16 +1278,16 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
     it("leaves out one of this user's the kernel hides by design (GitHub's runner)", () => {
       // GitHub's Ubuntu runner, as its non-root `runner`, has two: the user's `(sd-pam)`, not
       // dumpable, and `systemd --user`, with `CAP_WAKE_ALARM` permitted. Each kept every lock.
-      const sdPam = (fdOwner: number | Error) =>
+      const sdPam = (fdOwner: number | Error, theirs = status({}), mine = status({})) =>
         check(
           {
             '/p': ['1'],
-            '/p/self/status': status({}),
+            '/p/self/status': mine,
             '/p/1/fd': fail('EACCES'),
             '/p/1/task': ['1'],
             '/p/1/task/1/fd': fail('EACCES'),
             '/p/1/task/1/stat': '1 ((sd-pam)) S 1',
-            '/p/1/status': status({}),
+            '/p/1/status': theirs,
           },
           { '/p/1/fd': fdOwner },
         );
@@ -1208,6 +1298,19 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       expect(sdPam(65534)).toBe(false);
       expect(sdPam(ME)).toBe(true);
       expect(sdPam(fail('EACCES'))).toBe(true);
+      // The owner alone tells it, even where its `status` reads but its ids don't parse (fewer
+      // than four fields), so the credentials can't.
+      expect(sdPam(0, 'Name:\tx\nUid:\t1000\t1000\nGid:\t1000\nCapPrm:\t0\nCapEff:\t0\n')).toBe(
+        false,
+      );
+      expect(sdPam(ME, 'Name:\tx\nUid:\t1000\t1000\nGid:\t1000\nCapPrm:\t0\nCapEff:\t0\n')).toBe(
+        true,
+      );
+      // With `CAP_SYS_PTRACE` this process may read one that is not dumpable: one it still can't
+      // read is not explained, so it counts, whoever owns its `fd`.
+      const ptrace = status({ eff: '0000000000080000' });
+      expect(sdPam(0, status({}), ptrace)).toBe(true);
+      expect(sdPam(65534, status({ gid: 118 }), ptrace)).toBe(true);
       expect(
         liveOpenCheck(
           '/p',

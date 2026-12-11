@@ -376,7 +376,8 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     expect(kept).toEqual([{ residue, tmpDir: dir, skipped: [lock] }]);
     expect(existsSync(lock)).toBe(true);
     expect(existsSync(dir)).toBe(true);
-    // A host whose open-file check counts every such lock as open keeps it (and says why).
+    // A host whose open-file check counts every such lock as open keeps it (and says why; never
+    // in CI on Linux, where `openCheckBlocker` throws).
     const blocked = openCheckBlocker();
     if (blocked !== undefined) console.error(`#395 the lock stays on this host: ${blocked}`);
     expect(releaseSessionResidue(kept, () => () => false)).toEqual([]);

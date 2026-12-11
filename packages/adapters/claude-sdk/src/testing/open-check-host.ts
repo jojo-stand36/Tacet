@@ -86,6 +86,12 @@ export function unreadableProcesses(): UnreadableProcess[] {
  * `/proc` to read); on Linux, a process of this user's that it can't read and can't explain
  * (`unreadableProcesses` with `hidden` false) makes it keep every such lock. Asked of a fresh
  * empty file in a temp dir of its own, removed after.
+ *
+ * Throws where the answer would hide a regression, since the live tests then expect the lock kept
+ * by the very check they test: on Linux in CI (`CI` set), where the check must clear it (GitHub's
+ * runner does, #395), and on Linux wherever the check counts it as open but no such process is
+ * found (asked twice, for a process that went away between the two looks): a bug in the check,
+ * not a reason.
  */
 export function openCheckBlocker(): string | undefined {
   const dir = mkdtempSync(join(tmpdir(), 'tacet-open-check-'));
@@ -93,14 +99,26 @@ export function openCheckBlocker(): string | undefined {
     const file = join(dir, 'config.lock');
     writeFileSync(file, '');
     const st = lstatSync(file);
-    if (!liveOpenCheck()({ dev: st.dev, ino: st.ino, path: file })) return undefined;
+    const open = () => liveOpenCheck()({ dev: st.dev, ino: st.ino, path: file });
+    if (!open()) return undefined;
     if (process.platform !== 'linux')
       return `off Linux (${process.platform}) every file counts as open`;
-    const counted = unreadableProcesses().filter((p) => !p.hidden);
+    let counted = unreadableProcesses().filter((p) => !p.hidden);
+    if (counted.length === 0) {
+      if (!open()) return undefined;
+      counted = unreadableProcesses().filter((p) => !p.hidden);
+    }
     const list = counted.map((p) => `${p.pid} (${p.name}; ${p.ids})`).join('; ');
-    return `a process of this user's that can't be read counts as holding it: ${
-      list || 'none found again'
-    }`;
+    if (counted.length === 0) {
+      throw new Error(
+        "#395 the open-file check counts a fresh lock no process has open as open, but finds no process of this user's it cannot read and explain: a bug in the check",
+      );
+    }
+    const reason = `a process of this user's that can't be read counts as holding it: ${list}`;
+    if (process.env.CI) {
+      throw new Error(`#395 in CI on Linux the open-file check must clear the lock, but ${reason}`);
+    }
+    return reason;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

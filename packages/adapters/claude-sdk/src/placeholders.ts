@@ -317,25 +317,30 @@ export function removeSandboxResidue(
  * for the original cwd's `.git`), so while a command runs bubblewrap mounts `/dev/null` on an empty
  * 0444 file there, and a Claude Code that dies mid-command leaves it, after which each
  * `git config` write to the repo fails ("could not lock config file"). The caller vouches that
- * `gitDir` had no `config.lock` at the start of the session. Removed only while `gitDir` is a
- * real directory (never a symlink, nor reached through one) and the lock is a regular file (not a link) of this
- * user's, of 0 bytes, with no write bit in its mode, that no live process has open (`open`, by
- * default every `/proc/<pid>/fd`; a check that throws keeps it) and that is not a mount point in a
- * live process's mount namespace (`mounted`; if it is, it is `held`: a sandboxed command still
- * runs, as for `removeSandboxPlaceholders`). Mode and size alone would not do: git creates its lock
- * with `O_CREAT | O_EXCL` and mode 0666 less the umask, so under `umask 0222` (or on a file system
- * that forces modes) a live git's lock is also 0444 and empty until it writes the new config into
- * it; but git holds it open from creating it until it closes it just before the rename (seen with
- * git 2.43). What is left: a lock its holder has closed but not yet renamed or removed, one a tool
- * creates and opens only later (not git's way), one held by another user's process (root's, for
- * a user who is not root), whose open files this user can't read, one held by a process of this
- * user's that the kernel hides from this process likewise (not dumpable, other real, saved or
- * group ids, or permitted capabilities beyond this process's effective ones: `hiddenByKernel`;
- * it still creates files as this user), and one a process has open only under another name (a
- * hard link; the check `stat`s only fds whose link names a `config.lock`). Each such lock is also
- * 0444 and empty only under a `umask` with every write bit set or on a file system that forces
- * modes. The other way, an fd of the user's whose link or file can't be read (`ESTALE`, `EIO`)
- * keeps the lock for as long as it stays open.
+ * `gitDir` had no `config.lock` at the start of the session. Removed only while `gitDir` is a real
+ * directory (never a symlink, nor reached through one) and the lock is a regular file (not a link)
+ * of this user's, of 0 bytes, with no write bit in its mode, that no live process has open (`open`,
+ * by default every `/proc/<pid>/fd`; a check that throws keeps it) and that is not a mount point in
+ * a live process's mount namespace (`mounted`; if it is, it is `held`: a sandboxed command still
+ * runs, as for `removeSandboxPlaceholders`), and not while the repo's `config` has no write bit (by
+ * `lstat`, or when that can't be told), where such a lock is left for the user to remove. Mode and
+ * size alone would not do: git creates its lock with `O_CREAT | O_EXCL` and mode 0666 less the
+ * umask, and `git config` then gives it the mode of the config it replaces before it writes the new
+ * config into it (git 2.43: `chmod`, `write`, `rename`), so a live git's lock is also 0444 and
+ * empty for a while whenever `config` has no write bit, under any umask, and otherwise under `umask
+ * 0222` or on a file system that forces modes; but git holds it open from creating it until it
+ * closes it just before the rename (seen with git 2.43). What is left: a lock its holder has closed
+ * but not yet renamed or removed, one a tool creates and opens only later (not git's way), one held
+ * by another user's process (root's, for a user who is not root), whose open files this user can't
+ * read, one held by a process of this user's that the kernel hides from this process likewise (not
+ * dumpable, other real, saved or group ids, or permitted capabilities beyond this process's
+ * effective ones: `hiddenByKernel`; it still creates files as this user; see `liveOpenCheck` for
+ * the cases), and one a process has open only under another name (a hard link, or a bind mount of
+ * the file elsewhere; the check `stat`s only fds whose link names a `config.lock`). Each such lock
+ * is also 0444 and empty only under a `umask` with every write bit set or on a file system that
+ * forces modes (a holder that copies the mode of a `config` with no write bit is kept above). The
+ * other way, an fd of the user's whose link or file can't be read (`ESTALE`, `EIO`) keeps the lock
+ * for as long as it stays open.
  * Renamed aside and checked again there (the same file, still a lock by this rule) before it is
  * unlinked (`removeEmptyFile`). A crash between the two leaves an empty `.tacet-rm-<hex>` in
  * `gitDir`, and a lock that changed meanwhile while its name was taken again is kept as
@@ -354,7 +359,7 @@ export function removeSandboxConfigLock(
     st.isFile() && st.size === 0 && (st.mode & 0o222) === 0 && st.uid === uid;
   try {
     const first = lstatSync(lock);
-    if (!sandboxLock(first)) return 'kept';
+    if (!sandboxLock(first) || readOnlyConfig(gitDir)) return 'kept';
     let held: boolean;
     try {
       held = mounted(lock);
@@ -373,6 +378,20 @@ export function removeSandboxConfigLock(
     return removeEmptyFile(lock, same) ? 'removed' : 'kept';
   } catch {
     return 'kept';
+  }
+}
+
+/**
+ * Whether `<gitDir>/config` is there with no write bit in its mode (#395), or that can't be told:
+ * git gives its lock the mode of the config it replaces (`chmod`, before it writes the new config
+ * into it), so a live git's lock in such a repo is then 0444 and empty under the normal umask.
+ * By `lstat`: for a config that is a link, git takes its lock beside the link's target instead.
+ */
+function readOnlyConfig(gitDir: string): boolean {
+  try {
+    return (lstatSync(join(gitDir, 'config')).mode & 0o222) === 0;
+  } catch (err) {
+    return !gone(err);
   }
 }
 
@@ -658,18 +677,22 @@ const CAP_SYS_PTRACE = 1n << 19n;
 
 /**
  * Whether the kernel hides a process's open files from this process (`mine`) for a reason the
- * other's `status` (`theirs`) shows, the way it hides another user's (#395). The kernel follows
- * a process's `fd` links only for a caller that may ptrace-read it (`ptrace_may_access` with
+ * other's `status` (`theirs`) shows, the way it hides another user's (#395). The kernel follows a
+ * process's `fd` links only for a caller that may ptrace-read it (`ptrace_may_access` with
  * `PTRACE_MODE_READ_FSCREDS`): one whose file-system uid and gid equal the process's real,
  * effective and saved uids and gids, and whose effective capabilities hold the process's permitted
  * set (same user namespace); a caller with `CAP_SYS_PTRACE` in its effective set may read any. So
  * when this process lacks `CAP_SYS_PTRACE`, a process of this user's whose real or saved uid, or
- * whose real, effective or saved gid, is not this process's (a shell started with `sg` or
- * `newgrp`, or a service with a group of its own), or whose permitted capabilities go beyond this
- * process's effective ones (file or ambient capabilities; for root, a container's init with one
- * capability more than the session, the case seen), is hidden by design, and nothing it holds can
- * be told. False when either `status` can't be read, or when this process has `CAP_SYS_PTRACE`:
- * a process this process still can't read is then not explained (an LSM, say) and is kept.
+ * whose real, effective or saved gid, is not this process's (a shell started with `sg` or `newgrp`,
+ * such as `newgrp docker`; a rootful `docker run -u <uid>`, whose gid is 0; or a service with a
+ * group of its own), or whose permitted capabilities go beyond this process's effective ones (file
+ * or ambient capabilities; for root, a container's init with one capability more than the session,
+ * the case seen), is hidden by design, and nothing it holds can be told. False when either `status`
+ * can't be read, or when this process has `CAP_SYS_PTRACE`: a process this process still can't read
+ * is then not explained (an LSM, say) and is kept. This models the rule for a process in this
+ * process's own user namespace only: the kernel hides more from one in another (it then asks for
+ * `CAP_SYS_PTRACE` there instead of comparing capability sets), which this does not explain, so
+ * such a process errs toward counting (the lock is kept).
  */
 export function hiddenByCreds(mine: ProcCreds | undefined, theirs: ProcCreds | undefined): boolean {
   if (mine === undefined || theirs === undefined) return false;
@@ -692,10 +715,14 @@ export function hiddenByCreds(mine: ProcCreds | undefined, theirs: ProcCreds | u
  * its non-root `runner`: `(sd-pam)` of the user's `systemd --user` (not dumpable) and that
  * `systemd` (`CapPrm` holding `CAP_WAKE_ALARM`), each of which kept every lock until then. An exec
  * makes a process dumpable again (where its real and effective ids agree), so a git command is
- * never hidden this way unless `hiddenByCreds` says so; a program that takes the lock in its own
- * process after making itself not dumpable is. For root the `fd` owner tells nothing (it stays
- * root's either way). False where `uid` is null, or the owner can't be read and the credentials
- * don't tell.
+ * hidden this way only when `hiddenByCreds` says so, or when its exec left it not dumpable: a git
+ * binary this user can't read (execute-only: the kernel's `BINPRM_FLAGS_ENFORCE_NONDUMP`), or an
+ * exec that changes credentials (set-user-id or set-group-id, file capabilities); and so is a
+ * program that takes the lock in its own process after making itself not dumpable. For root the
+ * `fd` owner tells nothing (it stays root's either way). False where `uid` is null, where the
+ * owner can't be read and the credentials don't tell, and where this process has `CAP_SYS_PTRACE`
+ * in its effective set (`mine`): it may read a process that is not dumpable, so one it still
+ * can't read is not explained and counts.
  */
 export function hiddenByKernel(
   fs: Pick<ProcReader, 'read' | 'owner'>,
@@ -704,6 +731,7 @@ export function hiddenByKernel(
   mine: ProcCreds | undefined,
 ): boolean {
   if (uid === null) return false;
+  if (mine !== undefined && (mine.capEff & CAP_SYS_PTRACE) !== 0n) return false;
   try {
     if (fs.owner(join(dir, 'fd')) !== uid) return true;
   } catch {
@@ -720,9 +748,10 @@ export function hiddenByKernel(
  * with the file's. So a hung FUSE or NFS file some process has open never hangs the check, unless
  * it has the same name; a process in another mount namespace (a sandbox's) shows the path as its
  * namespace names it, hence the name alone; and a file a process has open only under another name
- * (a hard link) is not seen. An fd whose link or file can't be read (`ESTALE`, `EIO`, `EACCES`)
- * leaves that table unread, and a process of this user's then counts as holding the file for as
- * long as it keeps that fd open, which may be the rest of its life: the lock is kept until then.
+ * (a hard link, or a bind mount of the file under another name) is not seen. An fd whose link or
+ * file can't be read (`ESTALE`, `EIO`, `EACCES`) leaves that table unread, and a process of this
+ * user's then counts as holding the file for as long as it keeps that fd open, which may be the
+ * rest of its life: the lock is kept until then.
  *
  * A process whose own `fd` can't be listed (its main thread has exited while other threads run,
  * say), or lists empty (as it does for root once the main thread has exited, so an empty list is
@@ -731,14 +760,17 @@ export function hiddenByKernel(
  * `CLONE_FILES`) are rare, and only that first table is read. One that has vanished, or whose
  * threads are all zombies, is left out, and so, as for `liveMountinfo`, is one that can't be read
  * and that another user owns (`hidepid`, say). So is one of this user's that the kernel hides
- * from this process by design (`hiddenByKernel`): not dumpable (its `fd` given to root), or, while
- * this process lacks `CAP_SYS_PTRACE`, with a real or saved uid, or a real, effective or saved
+ * from this process by design while this process lacks `CAP_SYS_PTRACE` (`hiddenByKernel`): not
+ * dumpable (its `fd` given to root), or with a real or saved uid, or a real, effective or saved
  * gid, not this process's, or permitted capabilities beyond this process's effective ones
  * (`hiddenByCreds`). Without this, nothing was ever removed on GitHub's Ubuntu runner, as its
  * non-root `runner` (#395, CI: the user's `(sd-pam)` and `systemd --user`). Such a process still
- * creates files as this user, so one could hold the lock: a git it runs with other ids (from an
- * `sg` shell, say), or a program that takes the lock in its own process after making itself not
- * dumpable. That is left to chance, as for another user's. Any other process of this user's
+ * creates files as this user, so one could hold the lock, and that is left to chance, as for
+ * another user's: a git run with another gid (from an `sg` or `newgrp` shell, such as
+ * `newgrp docker`, or in a rootful `docker run -u <uid>`, whose gid is 0), a git binary this user
+ * can't read (execute-only, so its process stays not dumpable), a git whose exec changes its
+ * credentials (set-user-id or set-group-id, file capabilities), or a program that takes the lock in
+ * its own process after making itself not dumpable. Any other process of this user's
  * (`uid`; anyone's, when that can't be told) that still exists but can't be read counts as
  * holding it (an LSM's denial, say), as does a `proc` that can't be listed. Off Linux, where there
  * is no such `/proc`, everything counts as open.
