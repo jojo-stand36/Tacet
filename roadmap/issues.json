@@ -674,6 +674,19 @@
       "body": "Follow-up from the #285 review (PR #303).\n\nAfter a crash, Claude's Linux sandbox can leave empty placeholder files in a Worker checkout. The next start of the Mini-conductor clears them in `#removeCrashPlaceholders`, but only for sessions with no `worker.ended` recorded. Two cancel paths change that:\n- `tacet cancel <task>` while no run is live goes through `cancelStopped` / `cancelEvents`, which records `worker.ended` (`canceled`) for every open session of the task. It does not clear the placeholders.\n- The next start then sees those sessions as ended and skips them.\n\nSo the placeholders stay in the checkout until it is removed (gc, the landed sweep, or a forced removal). They hold no work. But a reused or inspected checkout shows stray files, and the integrity checks have to keep ignoring them.\n\n### Tasks\n- [ ] When a stopped task is canceled (`cancelStopped`), clear the sandbox placeholders of its open Claude sessions (`claude-sdk`, `pty:claude`) the way `#removeCrashPlaceholders` does: only paths tracked as placeholders against the session's `baseCommit`, never anything else in the checkout. Alternatively, have the start-time cleanup also cover sessions whose `worker.ended` came from a cancel with no run live, and pick whichever is simpler and safe.\n- [ ] Record a failure as a `maintenance.problem` (`reconcile`, as in #285), or report it through `tacet cancel`'s own output when no Mini-conductor is running.\n- [ ] Test: a crashed Claude session's task is canceled with no run live, and its placeholders are gone, with nothing else in the checkout touched.\n\n### Acceptance criteria\n- After `tacet cancel` of a task whose Claude session crashed, no sandbox placeholder from that session is left in its checkout (test).\n\n_See #263, #285, PR #303 and docs/ARCHITECTURE.md §2.4._"
     },
     {
+      "title": "Close the writes Claude's narrowed sandbox still allows",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:security",
+        "priority:p2",
+        "agent:claude",
+        "needs-human"
+      ],
+      "body": "Found while building #393. With the narrowing on, a sandboxed Bash command can still write: other users' and the user's own files under `/home` outside `HOME` (the scrub binds `/home` back whole), the main repo's shared `.git` refs, `HEAD` and objects (a Worker's checkout needs the shared `.git`), and a scrub root that Tacet keeps writable with a warning because it holds the checkout, the main git dir or the temp dir (a checkout under `/tmp`, or `HOME` inside a scrub root such as `/root`, where the narrowing is not tested live).\n\n### Tasks\n- [ ] Owner decision: which of these to close, and which to accept as recorded in ARCHITECTURE §6\n- [ ] For `/home` outside `HOME`: check whether a `denyWrite` of `/home` with `allowWrite` back for `HOME`'s needed dirs holds through the SDK\n- [ ] For the shared `.git`: check whether write access can be limited to the worktree's own refs and the objects a commit needs\n- [ ] Run the `HOME=/root` case live\n\n### Acceptance criteria\n- The decision is recorded in ARCHITECTURE §6\n- Each write that is closed has a live test as a non-root user showing it refused, while `git commit` in the checkout still works\n\n_See docs/ARCHITECTURE.md and docs/RESEARCH.md for context._"
+    },
+    {
       "title": "Codex Worker isolation does not hold for a repo under /tmp or $TMPDIR",
       "milestone": "M1 · Mini-conductor MVP",
       "labels": [
@@ -894,6 +907,18 @@
         "needs-human"
       ],
       "body": "Follow-up from #116 (option B). Unattended Codex Workers commit on a detached HEAD into their worktree's own object store (`GIT_OBJECT_DIRECTORY=<wt git dir>/objects`), so their commits are not in the repo until the Mini-conductor integrates them. Until then the main repo's `git gc`, `git prune` and `git fsck` fail on that worktree's HEAD, and so does any `git push` *into* the repo (its connectivity check walks every worktree HEAD), so the decision's `git push <repo> HEAD:refs/heads/tacet/<task>` does not work once two Workers run (found in PR #124). Everything in the Worker's worktree and git dir is untrusted and can change at any moment: git run outside the sandbox must not load config or hooks the Worker wrote.\n\n### Tasks\n- [ ] Propose the integration mechanism and get the owner's OK (replaces the push in ARCHITECTURE §6), e.g. from the main repo: read `<wt git dir>/HEAD` as data (40/64 hex), copy the objects reachable from it into the shared store (`pack-objects`/`index-pack` with the Worker's store only as an alternate, objects fsck'd), then `update-ref refs/heads/tacet/<task>`\n- [ ] Before each integration, re-check the worktree with `workerWorktree(cwd, repoRoot)` and run git with `trustedGitEnv` and `SAFE_GIT_ARGS` (`@tacet/adapter-codex-app-server`)\n- [ ] Integrate after each Worker turn that committed, and before a worktree is left idle or removed\n- [ ] Record the integration (commit id, ref) in the event log\n- [ ] On a refused worktree, stop the Worker and escalate; never run git there\n\n### Acceptance criteria\n- After a Worker commits, `refs/heads/tacet/<task>` in the repo points at the Worker's HEAD and `git gc` in the repo succeeds\n- Two Workers with unintegrated commits can both be integrated, in either order (test)\n- A Worker that rewrote `commondir`, its `.git` file or added `config.worktree` gets no git command run on its worktree outside the sandbox, and no hook in the worktree runs (test)\n- Corrupt or forged objects in the Worker's store are rejected, not integrated (test)\n\n_See docs/ARCHITECTURE.md §6 (Codex Worker isolation) and docs/adapters/capability-matrix.md §2._"
+    },
+    {
+      "title": "Keep toolchain caches working in Claude sessions with narrowed write roots",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:security",
+        "priority:p2",
+        "agent:claude"
+      ],
+      "body": "Found while building #393. With the narrowing on (sessions that allow Bash), Claude Code's read block puts `HOME` on a per-command tmpfs, so pnpm's store, `~/.npm` and `~/.cache/pip` start empty for every command and a real install downloads everything again. Toolchains under a real non-root `HOME` (cargo/rustup, nvm/fnm/volta, pyenv, Linuxbrew) and macOS were not checked.\n\n### Tasks\n- [ ] Decide how caches should work: point each tool's cache into a per-session dir inside a write root (for example through `npm_config_cache`, `PNPM_STORE_DIR`, `PIP_CACHE_DIR`), or re-open chosen cache dirs writable, and say what each choice exposes\n- [ ] Check cargo/rustup, nvm/fnm/volta, pyenv and Linuxbrew under a real non-root `HOME`, and record what breaks in the capability matrix row \"Sandbox write roots under the scrub (#390)\"\n- [ ] Record the macOS behaviour, or that it is not checked\n\n### Acceptance criteria\n- A live test as a non-root user shows that a second `pnpm install` in the same narrowed session reuses the first one's downloads\n- The capability matrix lists each toolchain as working, degraded or not checked\n\n_See docs/ARCHITECTURE.md and docs/RESEARCH.md for context._"
     },
     {
       "title": "Keep vendor keys out of Workers' tool subprocesses",

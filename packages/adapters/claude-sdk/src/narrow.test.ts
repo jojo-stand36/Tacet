@@ -1,0 +1,346 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  gitDirs,
+  mergeSettings,
+  narrowedSandbox,
+  SCRUB_WRITE_ROOTS,
+  sessionSandbox,
+  toolchainReads,
+} from './narrow.js';
+import { CLAUDE_TMP_BUDGET, releaseClaudeTmpdir } from './private-tmp.js';
+
+const linux = process.platform === 'linux';
+
+let root: string;
+let home: string;
+let cwd: string;
+beforeEach(() => {
+  // Short, so a private dir fits Claude's budget in it.
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'n-')));
+  home = join(root, 'h');
+  cwd = join(root, 'wt');
+  mkdirSync(home);
+  mkdirSync(cwd);
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** The scrub roots that do not hold the test's temp dir, where its HOME is. */
+const away = (): string[] =>
+  SCRUB_WRITE_ROOTS.filter((r) => !existsSync(r) || !`${root}/`.startsWith(`${realpathSync(r)}/`));
+
+const dirs = (...ps: string[]): string[] => {
+  for (const p of ps) mkdirSync(p, { recursive: true });
+  return ps;
+};
+
+/** `toolchainReads`' re-opened dirs, sorted. */
+const reads = (
+  path: string | undefined,
+  more: Partial<Parameters<typeof toolchainReads>[0]> = {},
+): string[] => toolchainReads({ cwd, home, path, ...more }).allowRead.sort();
+
+describe('toolchainReads', () => {
+  it('re-opens a toolchain dir under HOME, and the prefix of its bin or shims', () => {
+    const [nvm, pyenv, plain] = dirs(
+      join(home, '.nvm', 'versions', 'node', 'v24', 'bin'),
+      join(home, '.pyenv', 'shims'),
+      join(home, 'scripts'),
+    );
+    const path = [nvm, pyenv, plain, '/usr/bin', 'relative/bin'].join(':');
+    expect(reads(path)).toEqual(
+      [
+        nvm,
+        join(home, '.nvm', 'versions', 'node', 'v24'),
+        pyenv,
+        join(home, '.pyenv'),
+        plain,
+      ].sort(),
+    );
+  });
+
+  it("re-opens ~/.local/lib for ~/.local/bin, never all of ~/.local, nor HOME's own bin's HOME", () => {
+    const [local, own] = dirs(join(home, '.local', 'bin'), join(home, 'bin'));
+    mkdirSync(join(home, '.local', 'lib'));
+    expect(reads(`${local}:${own}`)).toEqual([local, join(home, '.local', 'lib'), own].sort());
+  });
+
+  it("re-opens rustup's home with Cargo's bin", () => {
+    const [cargo, rustup] = dirs(join(home, '.cargo', 'bin'), join(home, '.rustup'));
+    expect(reads(cargo)).toEqual([cargo, join(home, '.cargo'), rustup].sort());
+    const [elsewhere, rh] = dirs(join(home, '.c', 'bin'), join(home, 'r'));
+    expect(reads(elsewhere, { env: { CARGO_HOME: join(home, '.c'), RUSTUP_HOME: rh } })).toEqual(
+      [elsewhere, join(home, '.c'), rh].sort(),
+    );
+  });
+
+  it('leaves out what is missing, inside the checkout, or not hidden', () => {
+    const [inside] = dirs(join(cwd, 'node_modules', '.bin'));
+    const missing = join(home, 'gone', 'bin');
+    expect(reads([inside, missing, '/usr/bin', '/bin'].join(':'))).toEqual([]);
+    expect(toolchainReads({ cwd, home: undefined, path: undefined }).allowRead).toEqual([]);
+  });
+
+  it('re-opens no prefix for a bin or shims dir that does not exist', () => {
+    const prefix = join(home, '.tool');
+    mkdirSync(prefix);
+    expect(reads(join(prefix, 'bin'))).toEqual([]);
+    expect(reads(join(prefix, 'shims'))).toEqual([]);
+  });
+
+  it('re-opens only a dot-folder directly in HOME as a prefix: ~/work/bin, not all of ~/work', () => {
+    const [work, deeper, tool] = dirs(
+      join(home, 'work', 'bin'),
+      join(home, 'work', 'tool', 'bin'),
+      join(home, '.tool', 'bin'),
+    );
+    mkdirSync(join(home, 'work', 'other-repo'));
+    expect(reads(work)).toEqual([work]);
+    expect(reads(deeper)).toEqual([deeper, join(home, 'work', 'tool')].sort());
+    expect(reads(tool)).toEqual([tool, join(home, '.tool')].sort());
+  });
+
+  it('gives both spellings of a toolchain reached through a link', () => {
+    const [target] = dirs(join(home, 'real', 'tool', 'bin'));
+    symlinkSync(join(home, 'real'), join(home, 'link'));
+    const via = join(home, 'link', 'tool', 'bin');
+    expect(reads(via)).toEqual(
+      [via, target, join(home, 'link', 'tool'), join(home, 'real', 'tool')].sort(),
+    );
+  });
+
+  it('judges a link by its real path: never one to `/`, to HOME or to a hidden root', () => {
+    symlinkSync('/', join(home, 'rootlink'));
+    symlinkSync(home, join(home, '.homelink'));
+    symlinkSync('/home', join(home, '.homes'));
+    const [bin] = dirs(join(home, '.homelink', 'bin'));
+    const path = [join(home, 'rootlink'), join(home, '.homelink'), join(home, '.homes'), bin];
+    // `~/.homelink/bin` is `~/bin`: re-opened in both spellings, but its prefix, HOME, is not.
+    expect(reads(path.join(':'))).toEqual([bin, join(home, 'bin')].sort());
+  });
+
+  it("never re-opens a direct child of a read-block root, such as another user's /home/<x>", () => {
+    const other = readdirSync('/home', { withFileTypes: true }).find((d) => d.isDirectory());
+    if (!other) return;
+    expect(reads(join('/home', other.name))).toEqual([]);
+  });
+
+  it('drops, and reports, a dir that holds a path the session writes', () => {
+    // The main checkout's .git, the checkout itself and the sandbox's temp dir, under HOME.
+    const main = join(home, 'code', 'main');
+    const wt = join(home, '.tacet', 'x', 'wt1');
+    const [mainBin, wtBin, cache] = dirs(
+      join(main, 'bin'),
+      join(home, '.tacet', 'x', 'bin'),
+      join(home, '.cache'),
+    );
+    dirs(join(main, '.git'), wt, join(home, '.cache', 't'));
+    const needed = [
+      { at: wt, holds: 'the checkout' },
+      { at: join(main, '.git'), holds: "the repo's git dir" },
+      { at: join(home, '.cache', 't'), holds: "the sandbox's temp dir" },
+    ];
+    const r = toolchainReads({
+      cwd: wt,
+      home,
+      path: [mainBin, wtBin, cache].join(':'),
+      needed,
+    });
+    // Each bin dir alone: its prefix holds the main .git, or every worktree.
+    expect(r.allowRead.sort()).toEqual([mainBin, wtBin].sort());
+    expect(r.dropped).toEqual([
+      { path: main, holds: "the repo's git dir" },
+      { path: join(home, '.tacet', 'x'), holds: 'the checkout' },
+      { path: cache, holds: "the sandbox's temp dir" },
+    ]);
+  });
+});
+
+describe('narrowedSandbox', () => {
+  it('is Linux only (#390: macOS unverified)', () => {
+    expect(
+      narrowedSandbox({ cwd, home, claudeTmp: home, path: '', platform: 'darwin' }),
+    ).toBeUndefined();
+  });
+
+  it.runIf(linux)(
+    'turns the read block on and denies writes to each scrub root but the ones it needs',
+    () => {
+      const n = narrowedSandbox({ cwd, home, claudeTmp: join(home, '.c'), path: '' });
+      if (!n) throw new Error('not narrowed');
+      expect(n.settings.permissions).toEqual({ blockReadsOutsideWorkingDirectories: true });
+      const deny = n.settings.sandbox.filesystem.denyWrite;
+      // The checkout is in the temp dir here: that root is kept, and named.
+      const tmpRoot = SCRUB_WRITE_ROOTS.find((r) => root.startsWith(`${realpathSync(r)}/`));
+      if (tmpRoot) {
+        expect(deny).not.toContain(tmpRoot);
+        expect(n.kept).toEqual([{ root: tmpRoot, holds: 'the checkout' }]);
+      }
+      for (const r of ['/var', '/opt', '/run']) {
+        if (r !== tmpRoot && readdirSync('/').includes(r.slice(1))) expect(deny).toContain(r);
+      }
+      // Never a root that does not exist: it would become a mount point on the host.
+      for (const d of deny) expect(() => readdirSync(d)).not.toThrow(/ENOENT/);
+    },
+  );
+
+  it.runIf(linux)("keeps the root that holds the sandbox's temp dir or the repo's .git", () => {
+    const n = narrowedSandbox({ cwd: home, home, claudeTmp: '/var/tmp', path: '' });
+    expect(n?.kept).toContainEqual({ root: '/var', holds: "the sandbox's temp dir" });
+    expect(n?.settings.sandbox.filesystem.denyWrite).not.toContain('/var');
+  });
+
+  it.runIf(linux)("keeps the root that holds a repo's common git dir, wherever it is", () => {
+    // A bare repo with a linked worktree, under a root standing in for /var or /opt.
+    const v = join(root, 'v');
+    const common = join(v, 'repo.git');
+    const gitdir = join(common, 'worktrees', 'wt');
+    mkdirSync(gitdir, { recursive: true });
+    writeFileSync(join(gitdir, 'commondir'), '../..\n');
+    writeFileSync(join(cwd, '.git'), `gitdir: ${gitdir}\n`);
+    expect(gitDirs(cwd)).toEqual([gitdir, common]);
+    const n = narrowedSandbox({ cwd, home, claudeTmp: home, path: '', roots: [v] });
+    expect(n?.kept).toEqual([{ root: v, holds: "the repo's git dir" }]);
+    expect(n?.settings.sandbox.filesystem.denyWrite).toEqual([]);
+  });
+
+  it('finds a separate git dir, and one behind a link; none for a plain .git dir', () => {
+    const sep = join(root, 'g');
+    mkdirSync(sep);
+    writeFileSync(join(cwd, '.git'), 'gitdir: ../g\n');
+    expect(gitDirs(cwd)).toEqual([sep]);
+    rmSync(join(cwd, '.git'));
+    symlinkSync(sep, join(cwd, '.git'));
+    expect(gitDirs(cwd)).toEqual([sep]);
+    rmSync(join(cwd, '.git'));
+    mkdirSync(join(cwd, '.git'));
+    expect(gitDirs(cwd)).toEqual([]);
+    expect(gitDirs(join(root, 'none'))).toEqual([]);
+  });
+});
+
+describe('mergeSettings', () => {
+  it('merges permissions and sandbox deep, the narrowing winning and lists joined', () => {
+    const base = {
+      hooks: { Stop: [] },
+      permissions: { defaultMode: 'default', blockReadsOutsideWorkingDirectories: false },
+      sandbox: { enabled: true, filesystem: { denyWrite: ['/x'], allowWrite: ['/w'] } },
+    };
+    const over = {
+      permissions: { blockReadsOutsideWorkingDirectories: true },
+      sandbox: { filesystem: { allowRead: ['/r'], denyWrite: ['/x', '/tmp'] } },
+    };
+    expect(mergeSettings(base, over)).toEqual({
+      hooks: { Stop: [] },
+      permissions: { defaultMode: 'default', blockReadsOutsideWorkingDirectories: true },
+      sandbox: {
+        enabled: true,
+        filesystem: { denyWrite: ['/x', '/tmp'], allowWrite: ['/w'], allowRead: ['/r'] },
+      },
+    });
+    expect(mergeSettings(base, undefined)).toEqual(base);
+  });
+});
+
+describe.runIf(linux)('sessionSandbox', () => {
+  it("gives a Bash session TMPDIR in the temp root and the sandbox's temp dir in HOME", () => {
+    const s = sessionSandbox({
+      bash: true,
+      cwd,
+      home,
+      env: { PATH: '/usr/bin' },
+      root,
+      roots: away(),
+    });
+    try {
+      expect(s.tmpDir).toMatch(new RegExp(`^${root}/tacet-c-\\w{6}$`));
+      expect(s.sandboxTmpDir).toMatch(new RegExp(`^${home}/\\.tacet-c-\\w{6}$`));
+      expect(s.env).toEqual({ TMPDIR: s.tmpDir, CLAUDE_CODE_TMPDIR: s.sandboxTmpDir });
+      expect(s.settings?.permissions.blockReadsOutsideWorkingDirectories).toBe(true);
+      // No root here holds the checkout (the temp dir's is left out): no warning.
+      expect(s.warnings).toEqual([]);
+    } finally {
+      for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
+    }
+  });
+
+  it('gives a session without Bash one dir for both, and no settings', () => {
+    const s = sessionSandbox({ bash: false, cwd, home, env: {}, root });
+    try {
+      expect(s.sandboxTmpDir).toBeUndefined();
+      expect(s.env).toEqual({ TMPDIR: s.tmpDir, CLAUDE_CODE_TMPDIR: s.tmpDir });
+      expect(s.settings).toBeUndefined();
+      expect(s.warnings).toEqual([]);
+      expect(readdirSync(home)).toEqual([]);
+    } finally {
+      if (s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+    }
+  });
+
+  it('keeps the temp root writable, and says so, when HOME has no room', () => {
+    const long = join(root, 'x'.repeat(CLAUDE_TMP_BUDGET));
+    mkdirSync(long);
+    const s = sessionSandbox({ bash: true, cwd, home: long, env: {}, root, roots: away() });
+    try {
+      expect(s.sandboxTmpDir).toBeUndefined();
+      expect(s.env.CLAUDE_CODE_TMPDIR).toBe(s.tmpDir);
+      expect(s.warnings[0]).toMatch(/^HOME .* too long/);
+      expect(s.settings).toBeDefined();
+      const none = sessionSandbox({
+        bash: true,
+        cwd,
+        home: undefined,
+        env: {},
+        root,
+        roots: away(),
+      });
+      if (none.tmpDir) releaseClaudeTmpdir(none.tmpDir);
+      expect(none.warnings[0]).toMatch(/no HOME/);
+    } finally {
+      if (s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+    }
+  });
+
+  it('makes no dir in a HOME that lies in a scrub root other than /home: the temp root stays writable', () => {
+    // The test's temp dir stands in for /var, /root or /tmp, where HOME is.
+    const s = sessionSandbox({ bash: true, cwd, home, env: {}, root, roots: [root] });
+    try {
+      expect(s.sandboxTmpDir).toBeUndefined();
+      expect(s.env).toEqual({ TMPDIR: s.tmpDir, CLAUDE_CODE_TMPDIR: s.tmpDir });
+      expect(readdirSync(home)).toEqual([]);
+      expect(s.warnings[0]).toMatch(/^HOME .* is in .*stays writable instead/);
+      // That root holds the checkout and the temp dir: kept, and named.
+      expect(s.settings?.sandbox.filesystem.denyWrite).toEqual([]);
+    } finally {
+      if (s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+    }
+  });
+
+  it('releases both dirs when it fails after making them', () => {
+    const env: Record<string, string | undefined> = {};
+    Object.defineProperty(env, 'PATH', {
+      enumerable: true,
+      get: () => {
+        throw new Error('boom');
+      },
+    });
+    expect(() => sessionSandbox({ bash: true, cwd, home, env, root, roots: away() })).toThrow(
+      'boom',
+    );
+    expect(readdirSync(root).filter((n) => n.includes('tacet-c-'))).toEqual([]);
+    expect(readdirSync(home)).toEqual([]);
+  });
+});

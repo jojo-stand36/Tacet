@@ -79,9 +79,13 @@ function realPath(p: string): string {
   }
 }
 
-/** Name of the private temp dirs Tacet makes for Claude sessions: `tacet-c-` and mkdtemp's six. */
+/**
+ * Name of the private temp dirs Tacet makes for Claude sessions: `tacet-c-` and mkdtemp's six; a
+ * dot first for one made in HOME, for a session that may run Bash (#393).
+ */
 const PREFIX = 'tacet-c-';
 const NAME = /^tacet-c-[A-Za-z0-9]{6}$/;
+const HIDDEN_NAME = /^\.tacet-c-[A-Za-z0-9]{6}$/;
 
 /**
  * The longest `<T>/claude-<uid>` Claude Code uses as its sandbox TMPDIR: past it, it falls back
@@ -134,20 +138,25 @@ function uid(): number | undefined {
  * this was not verified; none, with a warning, when that path would be longer than Claude's
  * budget (it would fall back to the shared dir anyway). `residue`, the session's snapshot, goes
  * into the owner record, for the sweep to remove what a session whose host died left (#391).
+ * `hidden` names it `.tacet-c-XXXXXX`, for one made in HOME (#393); then the warning says so.
  */
 export function makeClaudeTmpdir(
   root = tmpdir(),
   platform: NodeJS.Platform = process.platform,
   residue?: SandboxResidue,
+  hidden = false,
 ): { dir?: string; warning?: string } {
   if (platform !== 'linux') return {};
-  const probe = join(root, `${PREFIX}XXXXXX`, `claude-${uid() ?? 0}`);
+  const prefix = hidden ? `.${PREFIX}` : PREFIX;
+  const probe = join(root, `${prefix}XXXXXX`, `claude-${uid() ?? 0}`);
   if (Buffer.byteLength(probe) > CLAUDE_TMP_BUDGET) {
     return {
-      warning: `temp dir ${root} is too long for a private Claude temp dir (${probe} is over ${CLAUDE_TMP_BUDGET} bytes): this session shares ${join(root, `claude-${uid() ?? 0}`)} with other Claude sessions (#326)`,
+      warning: hidden
+        ? `HOME ${root} is too long for a private Claude temp dir there (${probe} is over ${CLAUDE_TMP_BUDGET} bytes) (#393)`
+        : `temp dir ${root} is too long for a private Claude temp dir (${probe} is over ${CLAUDE_TMP_BUDGET} bytes): this session shares ${join(root, `claude-${uid() ?? 0}`)} with other Claude sessions (#326)`,
     };
   }
-  const dir = mkdtempSync(join(root, PREFIX));
+  const dir = mkdtempSync(join(root, prefix));
   try {
     chmodSync(dir, 0o700);
     const tmp = `${dir}.owner.${process.pid}`;
@@ -173,6 +182,8 @@ export function makeClaudeTmpdir(
 export interface HeldResidue {
   residue?: SandboxResidue | undefined;
   tmpDir?: string | undefined;
+  /** A narrowed session's second private dir, in HOME (#393): released with `tmpDir`. */
+  sandboxTmpDir?: string | undefined;
   /**
    * What an earlier try kept (its `skipped`, in `removeSandboxResidue`'s form): the only entries a
    * later try removes, so an empty entry of a listed name made since that try is never taken for
@@ -184,9 +195,9 @@ export interface HeldResidue {
 /**
  * For each session (one closing, and those an earlier close kept): remove what its sandbox left
  * (`removeSandboxResidue`; for a kept session only the entries it kept, `skipped`) and, once
- * nothing of it is held as a mount point and no mount point lies inside its private temp dir, that
- * dir and its record (#391). The adapters call it at each close and at each start (before the new
- * session's snapshot): a kept session's record names this host, which still runs, so no sweep
+ * nothing of it is held as a mount point and no mount point lies inside its private temp dirs,
+ * those dirs and their records (#391, #393). The adapters call it at each close and at each start
+ * (before the new session's snapshot): a kept session's record names this host, which still runs, so no sweep
  * removes it while the adapter lives. `mountCheck` gives one check for the whole call, which reads
  * the mount tables once, and only if some session has something to remove or a dir to release.
  * `onUnknown` is told when the mount tables could not be read (so everything was kept). Returns the
@@ -209,17 +220,19 @@ export function releaseSessionResidue(
         skipped = removeSandboxResidue(s.residue, check, only).skipped;
         held = skipped.length > 0;
       }
-      if (!held && s.tmpDir) {
-        // A mount point inside it: a sandboxed command still runs there.
-        if (mountedUnder(check, s.tmpDir)) held = true;
-        else releaseClaudeTmpdir(s.tmpDir);
-      }
+      const dirs = [s.tmpDir, s.sandboxTmpDir].filter((d): d is string => d !== undefined);
+      // A mount point inside one: a sandboxed command still runs there.
+      const c = check;
+      if (!held && dirs.some((d) => mountedUnder(c, d))) held = true;
+      if (!held) for (const d of dirs) releaseClaudeTmpdir(d);
     } catch {
       // Kept for the next try, as it was: it only ever leaves an empty entry in place.
       kept.push(s);
       continue;
     }
-    if (held) kept.push({ residue: s.residue, tmpDir: s.tmpDir, skipped });
+    if (held) {
+      kept.push({ residue: s.residue, tmpDir: s.tmpDir, sandboxTmpDir: s.sandboxTmpDir, skipped });
+    }
   }
   if (check?.unknown?.()) onUnknown?.();
   return kept;
@@ -323,7 +336,9 @@ function recordHome(residue: unknown): string | undefined {
 
 /**
  * Remove the private temp dirs under `root` that hosts killed before they could clean up left:
- * only a real directory (never a symlink) named `tacet-c-XXXXXX`, owned by this user, whose owner
+ * only a real directory (never a symlink) named `tacet-c-XXXXXX` (with `hidden`,
+ * `.tacet-c-XXXXXX`, as made in HOME for a session that may run Bash, #393: each sweep matches
+ * one name only), owned by this user, whose owner
  * record names a host in this PID namespace that is gone. A dir with no readable record, from
  * another namespace (or where either namespace is unknown), or whose host still runs is kept,
  * whatever its age. Only the host is checked: a Claude Code process that outlived its host (#127)
@@ -347,7 +362,11 @@ export function sweepClaudeTmpdirs(
   /** A check of which paths a live process holds as mount points; the live mount tables. */
   mountCheck: () => MountCheck = () => liveMountCheck(),
   onUnknown?: () => void,
+  /** Sweep `.tacet-c-XXXXXX` (the dirs made in HOME, #393) instead of `tacet-c-XXXXXX`. */
+  hidden = false,
 ): number {
+  const prefix = hidden ? `.${PREFIX}` : PREFIX;
+  const pattern = hidden ? HIDDEN_NAME : NAME;
   let names: string[];
   try {
     names = readdirSync(root);
@@ -359,13 +378,13 @@ export function sweepClaudeTmpdirs(
   let removed = 0;
   let check: MountCheck | undefined;
   for (const name of names) {
-    if (!name.startsWith(PREFIX)) continue;
+    if (!name.startsWith(prefix)) continue;
     const path = join(root, name);
     try {
       const st = lstatSync(path);
       if (me !== undefined && st.uid !== me) continue;
-      const base = name.split('.')[0] as string;
-      if (!NAME.test(base)) continue;
+      const base = name.endsWith('.owner') ? name.slice(0, -'.owner'.length) : name;
+      if (!pattern.test(base)) continue;
       if (name !== base) {
         // An owner record whose dir is gone.
         if (name === `${base}.owner` && st.isFile() && !existsSync(join(root, base))) {

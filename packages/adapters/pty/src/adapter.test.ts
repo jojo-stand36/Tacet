@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { liveMountCheck } from '@tacet/adapter-claude-sdk/launch';
+import { liveMountCheck, SCRUB_WRITE_ROOTS } from '@tacet/adapter-claude-sdk/launch';
 import { ForkRefusedError, ProfileRefusedError, type SessionHandle } from '@tacet/core';
 import { repoStateDir } from '@tacet/core/node';
 import { EventTap } from '@tacet/core/testing';
@@ -47,6 +47,8 @@ class FakeClaude implements Pty {
   readonly url: string;
   readonly token: string;
   readonly sessionId: string;
+  /** The settings file it was launched with, as read at launch. */
+  readonly settings: Record<string, unknown>;
   #exit: ((e: { exitCode: number }) => void)[] = [];
   constructor(
     readonly args: string[],
@@ -55,6 +57,7 @@ class FakeClaude implements Pty {
     const settings = JSON.parse(
       readFileSync(args[args.indexOf('--settings') + 1] as string, 'utf8'),
     );
+    this.settings = settings;
     // Every hook is a command that relays to Tacet (#164); its 0600 file holds the URL and token.
     const stop = settings.hooks.Stop[0].hooks[0];
     const file = /'([^']*\.hook\.json)'/.exec(String(stop.command))?.[1] as string;
@@ -280,7 +283,8 @@ describe('PtyAdapter (fake claude)', () => {
       const env = fake().opts.env;
       expect(env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe('1');
       if (process.platform === 'linux') {
-        // Claude Code's temp files and placeholders in a dir of the session's own (#326).
+        // Claude Code's temp files and placeholders in a dir of the session's own (#326). HOME
+        // is too long for the sandbox's temp dir there (#393), so it stays in that dir too.
         expect(env.CLAUDE_CODE_TMPDIR).toMatch(new RegExp(`^${short}/tacet-c-[A-Za-z0-9]{6}$`));
         expect(env.TMPDIR).toBe(env.CLAUDE_CODE_TMPDIR);
         expect(existsSync(env.CLAUDE_CODE_TMPDIR as string)).toBe(true);
@@ -291,6 +295,56 @@ describe('PtyAdapter (fake claude)', () => {
       rmSync(short, { recursive: true, force: true });
     }
   });
+
+  it.runIf(process.platform === 'linux')(
+    "narrows Claude's sandbox write roots: it always offers Bash (#393)",
+    async () => {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'bwrap'), '#!/bin/sh\n', { mode: 0o755 });
+      writeFileSync(join(bin, 'socat'), '#!/bin/sh\n', { mode: 0o755 });
+      const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+      // HOME short enough for `<HOME>/.tacet-c-XXXXXX/claude-<uid>` to fit Claude's budget.
+      const home = realpathSync(mkdtempSync(join(tmpdir(), 'h-')));
+      try {
+        const warnings: string[] = [];
+        const adapter = make(
+          { PATH: bin, HOME: home },
+          { subprocessScrub: true, tmpRoot: short, onWarning: (m: string) => warnings.push(m) },
+        );
+        const h = await adapter.start({ cwd: join(root, 'wt') });
+        const env = fake().opts.env;
+        expect(env.TMPDIR).toMatch(new RegExp(`^${short}/tacet-c-[A-Za-z0-9]{6}$`));
+        // A HOME in a scrub root other than /home (the temp dir, here as almost anywhere) gets no
+        // dir: the sandbox's temp dir stays in the temp root, and that is said (#393).
+        const homeRoot = SCRUB_WRITE_ROOTS.find(
+          (r) => existsSync(r) && `${home}/`.startsWith(`${realpathSync(r)}/`),
+        );
+        if (homeRoot) {
+          expect(env.CLAUDE_CODE_TMPDIR).toBe(env.TMPDIR);
+          expect(warnings).toContainEqual(expect.stringMatching(/^HOME .* stays writable instead/));
+        } else {
+          expect(env.CLAUDE_CODE_TMPDIR).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
+        }
+        // The narrowing goes in the same settings file as the hooks.
+        const settings = fake().settings as {
+          hooks: object;
+          permissions: object;
+          sandbox: { filesystem: { allowRead: string[]; denyWrite: string[] } };
+        };
+        expect(settings.hooks).toBeDefined();
+        expect(settings.permissions).toEqual({ blockReadsOutsideWorkingDirectories: true });
+        expect(settings.sandbox.filesystem.allowRead).toEqual([]);
+        if (existsSync('/var')) expect(settings.sandbox.filesystem.denyWrite).toContain('/var');
+        await adapter.close(h);
+        expect(readdirSync(short)).toEqual([]);
+        expect(readdirSync(home)).toEqual([]);
+      } finally {
+        rmSync(short, { recursive: true, force: true });
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
 
   it.runIf(process.platform === 'linux')(
     'keeps what a running command holds at close, and tries it again at each start and close (#391)',
@@ -377,7 +431,10 @@ describe('PtyAdapter (fake claude)', () => {
           writeFileSync(join(wt, '.github'), '');
           await adapter.close(h);
         }
-        expect(warnings).toEqual([expect.stringMatching(/can't read which files and folders/)]);
+        // HOME is too long for the sandbox's temp dir there (#393): only #391's warning counts here.
+        expect(warnings.filter((w) => w.includes('#391'))).toEqual([
+          expect.stringMatching(/can't read which files and folders/),
+        ]);
         expect(existsSync(join(wt, '.github'))).toBe(true);
         expect(readdirSync(short)).toHaveLength(4);
       } finally {

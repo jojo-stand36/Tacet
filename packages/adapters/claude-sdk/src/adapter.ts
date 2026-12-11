@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { cpSync, mkdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import {
   type CanUseTool,
   type EffortLevel,
@@ -43,6 +43,7 @@ import {
 import { authEnv, type ClaudeAuthRoute, claudeEnvAllow, withSubprocessScrub } from './auth.js';
 import { isOwnDir, removeClaudeConfigDir, repoOf, sweepClaudeConfigDirs } from './config-dirs.js';
 import { removeMcpConfig, sweepStaleMcpConfigs, writeMcpConfig } from './mcp-config.js';
+import { type SessionSandbox, sessionSandbox } from './narrow.js';
 import {
   type MountCheck,
   residueSnapshot,
@@ -50,9 +51,7 @@ import {
   type SandboxResidue,
 } from './placeholders.js';
 import {
-  claudeTmpEnv,
   type HeldResidue,
-  makeClaudeTmpdir,
   refuseSharedCwd,
   releaseClaudeTmpdir,
   releaseSessionResidue,
@@ -216,6 +215,8 @@ interface Session {
   placeholders: SandboxResidue | undefined;
   /** Under the scrub: its private temp dir, removed at close (#326). */
   tmpDir: string | undefined;
+  /** Under the scrub, when it may run Bash: its second private dir, in HOME, removed at close (#393). */
+  sandboxTmpDir: string | undefined;
   /** Scrubs message text across delta boundaries (#109); made on the first event. */
   deltas?: DeltaScrubber;
   model: string | undefined;
@@ -359,6 +360,10 @@ export class ClaudeSdkAdapter implements AgentAdapter {
         // Tried again by the next Mini-conductor that starts.
       }
       sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
+      // Those of sessions that may run Bash are in HOME (#393).
+      if (env.HOME && isAbsolute(env.HOME)) {
+        sweepClaudeTmpdirs(env.HOME, env.HOME, this.#opts.mountCheck, this.#mountsUnknown, true);
+      }
     }
     // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
     this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck, this.#mountsUnknown);
@@ -438,22 +443,34 @@ export class ClaudeSdkAdapter implements AgentAdapter {
     }
     // A session that never started leaves nothing to resume.
     let tmpDir: string | undefined;
+    let sandboxTmpDir: string | undefined;
     const unmake = () => {
       if (tmpDir) releaseClaudeTmpdir(tmpDir);
+      if (sandboxTmpDir) releaseClaudeTmpdir(sandboxTmpDir);
       if (madeConfigDir && configDir) rmSync(configDir, { recursive: true, force: true });
     };
 
+    // Narrowed sandbox write roots for a session that may run Bash (#393).
+    let narrowing: SessionSandbox['settings'];
     if (scrub) {
       // Claude Code's own temp files and the sandbox's placeholders in a dir of this session's,
-      // not the shared temp dir (#326).
+      // not the shared temp dir (#326). A session that may run Bash also gets its write roots
+      // narrowed, and the sandbox's temp dir, which its commands write, in HOME (#393).
       try {
         // Its record names what the sandbox may leave, for the sweep after a crash (#391).
-        const made = makeClaudeTmpdir(this.#opts.tmpRoot, undefined, placeholders);
-        if (made.warning) this.#opts.onWarning?.(made.warning);
-        if (made.dir) {
-          tmpDir = made.dir;
-          Object.assign(env, claudeTmpEnv(made.dir));
-        }
+        const made = sessionSandbox({
+          bash: !this.#opts.fileToolsOnly,
+          cwd: opts.cwd,
+          home: env.HOME,
+          env,
+          root: this.#opts.tmpRoot,
+          residue: placeholders,
+        });
+        for (const w of made.warnings) this.#opts.onWarning?.(w);
+        tmpDir = made.tmpDir;
+        sandboxTmpDir = made.sandboxTmpDir;
+        Object.assign(env, made.env);
+        narrowing = made.settings;
       } catch (err) {
         unmake();
         throw err;
@@ -559,6 +576,8 @@ export class ClaudeSdkAdapter implements AgentAdapter {
                 },
               }
             : {}),
+          // The flag settings layer, as `--settings` (SDK 0.3.319 `Options.settings`; #393).
+          ...(narrowing ? { settings: narrowing } : {}),
           ...(opts.model !== undefined ? { model: opts.model } : {}),
           ...(effort !== undefined ? { effort } : {}),
           ...(opts.contextWindow === CONTEXT_1M ? { betas: ['context-1m-2025-08-07'] } : {}),
@@ -601,6 +620,7 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       secrets: mcpHeaderSecrets(opts.mcpServers),
       placeholders,
       tmpDir,
+      sandboxTmpDir,
       model: opts.model,
       effort,
       contextWindow: opts.contextWindow,
@@ -625,6 +645,7 @@ export class ClaudeSdkAdapter implements AgentAdapter {
         await this.close(handle);
         // `close` removed the temp dir already.
         tmpDir = undefined;
+        sandboxTmpDir = undefined;
         // Refused before its first turn: its handle is never returned, so nothing resumes it.
         unmake();
         throw err;
@@ -714,7 +735,10 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       // temp dir and its record (which names them) stay, tried again at this adapter's next start
       // or close, and by the sweep once this host is gone (#391).
       this.#held = releaseSessionResidue(
-        [...this.#held, { residue: s.placeholders, tmpDir: s.tmpDir }],
+        [
+          ...this.#held,
+          { residue: s.placeholders, tmpDir: s.tmpDir, sandboxTmpDir: s.sandboxTmpDir },
+        ],
         this.#opts.mountCheck,
         this.#mountsUnknown,
       );

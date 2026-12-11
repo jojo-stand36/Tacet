@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -133,6 +134,20 @@ describe.runIf(linux)('makeClaudeTmpdir and releaseClaudeTmpdir', () => {
 
   it('makes none off Linux', () => {
     expect(makeClaudeTmpdir(root, 'darwin')).toEqual({});
+  });
+
+  it('makes a hidden one, in HOME, for the sandbox of a session that may run Bash (#393)', () => {
+    const { dir, warning } = makeClaudeTmpdir(root, 'linux', undefined, true);
+    expect(warning).toBeUndefined();
+    if (!dir) throw new Error('no dir');
+    expect(dir).toMatch(/\/\.tacet-c-[A-Za-z0-9]{6}$/);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    releaseClaudeTmpdir(dir);
+    expect(readdirSync(root)).toEqual([]);
+    // Too long, in HOME: says so, as HOME.
+    const long = join(root, 'x'.repeat(CLAUDE_TMP_BUDGET));
+    mkdirSync(long);
+    expect(makeClaudeTmpdir(long, 'linux', undefined, true).warning).toMatch(/^HOME .* too long/);
   });
 
   it('never follows a symlink inside the dir', () => {
@@ -426,6 +441,36 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     expect(sweepClaudeTmpdirs(root)).toBe(1);
     expect(existsSync(dir)).toBe(false);
     expect(existsSync(`${dir}.owner`)).toBe(false);
+  });
+
+  it("removes a hidden one in HOME whose host is gone, and keeps others' (#393)", () => {
+    const dir = leftDir('.tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
+    const live = leftDir('.tacet-c-zZ9yY8', { host: process.pid, ns: ns() });
+    const other = leftDir('.tacet-x-aB3dE9', { host: deadPid(), ns: ns() });
+    expect(sweepClaudeTmpdirs(root, undefined, undefined, undefined, true)).toBe(1);
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(`${dir}.owner`)).toBe(false);
+    expect(existsSync(live)).toBe(true);
+    expect(existsSync(other)).toBe(true);
+  });
+
+  it('matches one name per sweep: the temp root its own, HOME the hidden one (#393)', () => {
+    const plain = leftDir('tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
+    const hidden = leftDir('.tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
+    // The temp root's sweep leaves a hidden one, and its record, alone.
+    expect(sweepClaudeTmpdirs(root)).toBe(1);
+    expect(existsSync(plain)).toBe(false);
+    expect(existsSync(hidden)).toBe(true);
+    expect(existsSync(`${hidden}.owner`)).toBe(true);
+    // A record of the other name whose dir is gone is left too.
+    const orphan = leftDir('tacet-c-zZ9yY8', { host: deadPid(), ns: ns() });
+    rmSync(orphan, { recursive: true });
+    // HOME's sweep leaves a plain one alone.
+    const plain2 = leftDir('tacet-c-qQ1wW2', { host: deadPid(), ns: ns() });
+    expect(sweepClaudeTmpdirs(root, undefined, undefined, undefined, true)).toBe(1);
+    expect(existsSync(hidden)).toBe(false);
+    expect(existsSync(plain2)).toBe(true);
+    expect(existsSync(`${orphan}.owner`)).toBe(true);
   });
 
   it('keeps a dir whose host runs', () => {
