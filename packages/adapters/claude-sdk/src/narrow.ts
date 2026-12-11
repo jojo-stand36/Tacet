@@ -52,8 +52,9 @@ export const HOME_ROOT = '/home';
  * "Sandbox profile has N bwrap arguments and bwrap accepts at most 9000 (about 3000 mounts)"; each
  * deny path takes about three), so every command would fail. 1,000 entries leave about 6,000
  * arguments for Claude Code's own mounts (its built-in write protection for the repos in and below
- * the working directory, the read block's re-opens). A dir whose entries would pass it is left
- * writable, with a warning (`crowded`).
+ * the working directory, the read block's re-opens). `/home` is walked first, so the cap goes to
+ * it before the other roots. A dir whose entries would pass what is left is left writable, with a
+ * warning (`crowded`).
  */
 export const ENTRY_DENY_MAX = 1000;
 
@@ -67,6 +68,15 @@ export const READ_BLOCK_ROOTS = ['/home', '/root', '/mnt', '/media', '/run/media
 export interface NeededPath {
   at: string;
   holds: string;
+}
+
+/** A dir left writable because its entries would pass the cap on entry denies (#398). */
+export interface Crowded {
+  dir: string;
+  /** The deny entries it would have taken. */
+  entries: number;
+  /** What was left of `ENTRY_DENY_MAX` when it was reached. */
+  left: number;
 }
 
 /** What a session that may run Bash gets (#393). */
@@ -87,8 +97,11 @@ export interface NarrowedSandbox {
   dropped: { path: string; holds: string }[];
   /** Dirs entered that could not be listed, so stay writable: for a warning (#398). */
   unlisted?: string[];
-  /** Dirs entered with too many entries to deny (`ENTRY_DENY_MAX`), left writable (#398). */
-  crowded?: string[];
+  /**
+   * Dirs entered with too many entries to deny (`ENTRY_DENY_MAX`), left writable (#398): each
+   * with the number of deny entries it would have taken and how many were left of the cap.
+   */
+  crowded?: Crowded[];
   /** Sticky world-writable dirs entered (`/tmp`), whose entries come and go: left writable. */
   sticky?: string[];
 }
@@ -127,10 +140,12 @@ export function narrowedSandbox(opts: {
   const kept: NarrowedSandbox['kept'] = [];
   const entered: NonNullable<NarrowedSandbox['entered']> = [];
   const unlisted: string[] = [];
-  const crowded: string[] = [];
+  const crowded: Crowded[] = [];
   const sticky: string[] = [];
   let budget = ENTRY_DENY_MAX;
-  for (const root of [...(opts.roots ?? SCRUB_WRITE_ROOTS), homeRoot]) {
+  // `/home` first: its entries are the user's own files and other users' homes, so the cap on
+  // entry denies goes to it before any other root a path the session writes lies in.
+  for (const root of [homeRoot, ...(opts.roots ?? SCRUB_WRITE_ROOTS)]) {
     // A deny path that does not exist would become a mount point on the host.
     if (!isDir(root)) continue;
     const at = real(root);
@@ -144,14 +159,21 @@ export function narrowedSandbox(opts: {
     }
     // Otherwise the root itself, or, where it holds such a path, its other entries (#398).
     const r = homeDenies({ root, keep, max: budget });
-    budget -= r.deny.length;
+    // A root denied whole takes its one or two entries even with nothing left.
+    budget = Math.max(0, budget - r.deny.length);
+    // Each once: two roots can lead to the same dir (one a link into another).
     for (const d of r.deny) if (!denyWrite.includes(d)) denyWrite.push(d);
-    unlisted.push(...r.unlisted);
-    crowded.push(...r.crowded);
-    sticky.push(...r.sticky);
+    for (const d of r.unlisted) if (!unlisted.includes(d)) unlisted.push(d);
+    for (const c of r.crowded) if (!crowded.some((o) => o.dir === c.dir)) crowded.push(c);
+    for (const d of r.sticky) if (!sticky.includes(d)) sticky.push(d);
     const holder = writes.find((n) => within(n.at, at));
     // `/home` holding HOME or the checkout is the usual case, documented, not warned of.
-    if (holder && root !== homeRoot && !r.crowded.includes(at) && !r.sticky.includes(at)) {
+    if (
+      holder &&
+      root !== homeRoot &&
+      !r.crowded.some((c) => c.dir === at) &&
+      !r.sticky.includes(at)
+    ) {
       entered.push({ root, holds: holder.holds });
     }
   }
@@ -202,6 +224,11 @@ export function narrowedSandbox(opts: {
  *   removal (seen live: with entries of `/tmp` removed and remade in a loop, a Worker's Bash
  *   command never ran), while new entries could be made there anyway.
  *
+ * Denied entry by entry though their entries come and go too: `/run` and `/run/user/<uid>`
+ * (entered only when a path the session writes lies there: a temp dir or checkout under
+ * `XDG_RUNTIME_DIR`, say). A command that races the removal of one of their entries can fail as in
+ * a sticky dir: a residual risk, not seen live (#398).
+ *
  * A deny path that does not exist would become a mount point on the host, so only entries seen to
  * exist are listed (one removed meanwhile gets an empty placeholder while each command runs, where
  * file modes let the sandbox make one, which Claude Code removes after the command).
@@ -209,15 +236,15 @@ export function narrowedSandbox(opts: {
 export function homeDenies(opts: { root: string; keep: readonly string[]; max?: number }): {
   deny: string[];
   unlisted: string[];
-  crowded: string[];
+  crowded: Crowded[];
   sticky: string[];
 } {
   const deny: string[] = [];
   const unlisted: string[] = [];
-  const crowded: string[] = [];
+  const crowded: Crowded[] = [];
   const sticky: string[] = [];
   const out = () => ({ deny, unlisted, crowded, sticky });
-  const max = opts.max ?? ENTRY_DENY_MAX;
+  const max = Math.max(0, opts.max ?? ENTRY_DENY_MAX);
   if (!isDir(opts.root)) return out();
   const at = real(opts.root);
   const keep = opts.keep.map(real);
@@ -256,9 +283,10 @@ export function homeDenies(opts: { root: string; keep: readonly string[]; max?: 
       if (st.isDirectory() && keep.some((k) => within(k, p))) enter.push(p);
       else if (st.isDirectory() || st.isFile()) here.push(...spell(p));
     }
-    // Too many to deny: the whole dir stays writable rather than every command failing.
-    if (deny.length + here.length > max) {
-      crowded.push(dir);
+    // Too many to deny: the whole dir stays writable rather than every command failing. A dir
+    // with nothing of its own to deny (only the way on) is never crowded, whatever is left.
+    if (here.length > 0 && deny.length + here.length > max) {
+      crowded.push({ dir, entries: here.length, left: max - deny.length });
       return;
     }
     deny.push(...here);
@@ -545,14 +573,14 @@ export function sessionSandbox(opts: {
         `this session's sandboxed commands can still make new entries in ${k.root}, and in the dirs there on the way to ${k.holds}, and may rename those dirs: it holds ${k.holds}, so only its other entries are denied (#398)`,
       );
     }
-    for (const d of narrowed.crowded ?? []) {
+    for (const c of narrowed.crowded ?? []) {
       warnings.push(
-        `this session's sandboxed commands can still write anywhere in ${d}: it has too many entries to deny one by one within Claude Code's limit on sandbox mounts (#398)`,
+        `this session's sandboxed commands can still write anywhere in ${c.dir}: denying its entries one by one would take ${c.entries} write denies, and only ${c.left} of the ${ENTRY_DENY_MAX} a session may add (ENTRY_DENY_MAX, within Claude Code's limit on sandbox mounts) were left; with fewer entries there it would be closed (#398)`,
       );
     }
     for (const d of narrowed.sticky ?? []) {
       warnings.push(
-        `this session's sandboxed commands can still write anywhere in ${d}: anyone may make and remove entries there, so they are not denied one by one (a command would fail as one goes, #398)`,
+        `this session's sandboxed commands can still write anywhere in ${d}: anyone may make and remove entries there, so they are not denied one by one (a command would fail as one goes); to have it closed, move the checkout and the temp dir (and HOME, if it is there) out of ${d} (#398)`,
       );
     }
     for (const d of narrowed.unlisted ?? []) {

@@ -216,8 +216,9 @@ describe('narrowedSandbox', () => {
       if (tmpRoot) {
         const at = realpathSync(tmpRoot);
         expect(deny).not.toContain(tmpRoot);
-        if (n.sticky?.includes(at) || n.crowded?.includes(at)) expect(n.entered).toBeUndefined();
-        else expect(n.entered).toEqual([{ root: tmpRoot, holds: 'HOME' }]);
+        if (n.sticky?.includes(at) || n.crowded?.some((c) => c.dir === at)) {
+          expect(n.entered).toBeUndefined();
+        } else expect(n.entered).toEqual([{ root: tmpRoot, holds: 'HOME' }]);
         if (at === '/tmp') expect(n.sticky).toEqual(['/tmp']);
       }
       for (const r of ['/var', '/opt', '/run']) {
@@ -344,7 +345,7 @@ describe('narrowedSandbox', () => {
       roots: [],
       homeRoot: hm,
     });
-    expect(n?.crowded).toEqual([hm]);
+    expect(n?.crowded).toEqual([{ dir: hm, entries: ENTRY_DENY_MAX + 1, left: ENTRY_DENY_MAX }]);
     expect(n?.settings.sandbox.filesystem.denyWrite).toEqual([]);
     // One fewer fits.
     rmSync(join(hm, 'f0'));
@@ -358,6 +359,70 @@ describe('narrowedSandbox', () => {
     });
     expect(fits?.crowded).toBeUndefined();
     expect(fits?.settings.sandbox.filesystem.denyWrite).toHaveLength(ENTRY_DENY_MAX);
+  });
+
+  it.runIf(linux)('spends the cap on /home first, then on the other roots (#398)', () => {
+    // A root holding the sandbox's temp dir, and /home holding HOME and the checkout, each with
+    // 600 entries to deny: /home is denied in full, the other root left writable (crowded).
+    const hm = join(root, 'hm');
+    const me = join(hm, 'me');
+    const other = join(root, 'other');
+    const tmp = join(other, 'c');
+    dirs(me, tmp);
+    for (let i = 0; i < 600; i++) {
+      writeFileSync(join(hm, `f${i}`), '');
+      writeFileSync(join(other, `f${i}`), '');
+    }
+    const n = narrowedSandbox({
+      cwd: me,
+      home: me,
+      claudeTmp: tmp,
+      path: '',
+      roots: [other],
+      homeRoot: hm,
+    });
+    const deny = n?.settings.sandbox.filesystem.denyWrite ?? [];
+    expect(deny).toHaveLength(600);
+    expect(deny.every((d) => dirname(d) === hm)).toBe(true);
+    expect(n?.crowded).toEqual([{ dir: other, entries: 600, left: ENTRY_DENY_MAX - 600 }]);
+  });
+
+  it.runIf(linux)(
+    'denies a root whole even with no cap left, and calls no dir crowded for it',
+    () => {
+      // /home takes the whole cap; a root with no path the session writes is still denied whole,
+      // and one that holds only the way to the temp dir is not called crowded.
+      const hm = join(root, 'hm');
+      const me = join(hm, 'me');
+      const closed = join(root, 'closed');
+      const via = join(root, 'via');
+      const tmp = join(via, 'a', 'c');
+      dirs(me, closed, tmp);
+      for (let i = 0; i < ENTRY_DENY_MAX; i++) writeFileSync(join(hm, `f${i}`), '');
+      const n = narrowedSandbox({
+        cwd: me,
+        home: me,
+        claudeTmp: tmp,
+        path: '',
+        roots: [closed, via],
+        homeRoot: hm,
+      });
+      const deny = n?.settings.sandbox.filesystem.denyWrite ?? [];
+      expect(deny).toHaveLength(ENTRY_DENY_MAX + 1);
+      expect(deny).toContain(closed);
+      expect(n?.crowded).toBeUndefined();
+    },
+  );
+
+  it.runIf(linux)('names a dir left writable once, though two roots lead to it', () => {
+    const r = join(root, 'r');
+    const link = join(root, 'rlink');
+    const tmp = join(r, 'locked', 'c');
+    dirs(join(home, 'x'), tmp);
+    symlinkSync(r, link);
+    unreadable.add(join(r, 'locked'));
+    const n = narrowedSandbox({ cwd, home, claudeTmp: tmp, path: '', roots: [r, link] });
+    expect(n?.unlisted).toEqual([join(r, 'locked')]);
   });
 
   it('finds a separate git dir, and one behind a link; none for a plain .git dir', () => {
@@ -454,10 +519,27 @@ describe.runIf(linux)('homeDenies (#398)', () => {
     expect(homeDenies({ root: hm, keep: [wt], max: 2 })).toEqual({
       deny: [join(hm, 'x')],
       unlisted: [],
-      crowded: [join(hm, 'shared')],
+      crowded: [{ dir: join(hm, 'shared'), entries: 2, left: 1 }],
       sticky: [],
     });
     expect(homeDenies({ root: hm, keep: [wt], max: 3 }).crowded).toEqual([]);
+  });
+
+  it('never calls a dir crowded that has nothing of its own to deny, whatever is left', () => {
+    const wt = join(hm, 'shared', 'repo');
+    dirs(wt);
+    for (const max of [0, -5]) {
+      expect(homeDenies({ root: hm, keep: [wt], max })).toEqual({
+        deny: [],
+        unlisted: [],
+        crowded: [],
+        sticky: [],
+      });
+    }
+    dirs(join(hm, 'x'));
+    expect(homeDenies({ root: hm, keep: [wt], max: -5 }).crowded).toEqual([
+      { dir: hm, entries: 1, left: 0 },
+    ]);
   });
 
   it('denies the root itself when it holds no kept path, and nothing when one holds it', () => {
@@ -618,10 +700,10 @@ describe.runIf(linux)('sessionSandbox', () => {
           `this session's sandboxed commands can still write in ${join(hm, 'locked')}: it can't be listed, so its entries can't be denied one by one (#398)`,
         ],
         [
-          `this session's sandboxed commands can still write anywhere in ${join(hm, 'crowd')}: it has too many entries to deny one by one within Claude Code's limit on sandbox mounts (#398)`,
+          `this session's sandboxed commands can still write anywhere in ${join(hm, 'crowd')}: denying its entries one by one would take ${ENTRY_DENY_MAX + 1} write denies, and only ${ENTRY_DENY_MAX - 2} of the ${ENTRY_DENY_MAX} a session may add (ENTRY_DENY_MAX, within Claude Code's limit on sandbox mounts) were left; with fewer entries there it would be closed (#398)`,
         ],
         [
-          `this session's sandboxed commands can still write anywhere in ${join(hm, 'tmp')}: anyone may make and remove entries there, so they are not denied one by one (a command would fail as one goes, #398)`,
+          `this session's sandboxed commands can still write anywhere in ${join(hm, 'tmp')}: anyone may make and remove entries there, so they are not denied one by one (a command would fail as one goes); to have it closed, move the checkout and the temp dir (and HOME, if it is there) out of ${join(hm, 'tmp')} (#398)`,
         ],
         [
           `this session's sandboxed commands can still write anywhere in ${hm}: it holds HOME, which a write deny would make read-only (#393)`,
