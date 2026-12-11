@@ -464,16 +464,17 @@ function deadThread(fs: Pick<ProcReader, 'read'>, dir: string): boolean {
 
 /**
  * Whether a thread whose `mountinfo` can't be read holds no mount namespace any more (#403): its
- * `ns/mnt` link, read after that failure, says `ENOENT`. The kernel answers so only when the
- * thread's `nsproxy` is gone (`ns_get_name` finds no namespace; a thread that is gone or that
- * this process may not inspect answers `EACCES`), which `do_exit` drops in
- * `exit_task_namespaces` before `exit_notify` makes the thread a zombie, and the same missing
- * `nsproxy` is what makes `mountinfo` answer `EINVAL` (`mounts_open_common`). So an exiting
+ * `ns/mnt` link, read after that failure, says `ENOENT`. The kernel answers so only for a thread
+ * that holds none: one already reaped (at lookup), or one whose `nsproxy` is gone (`ns_get_name`
+ * finds no namespace; a thread this process may not inspect answers `EACCES`, and so does a reaped
+ * thread while its dentry is held, `proc_ns_readlink`, holding nothing either way), which `do_exit`
+ * drops in `exit_task_namespaces` before `exit_notify` makes the thread a zombie, and the same
+ * missing `nsproxy` is what makes `mountinfo` answer `EINVAL` (`mounts_open_common`). So an exiting
  * process of this user's, still running (`R`) in that window, never stands for a live one that
- * can't be read, while one that can't be read for any other reason (`EACCES` from an LSM, say,
- * with its namespace still held) still counts. Checked against Linux 6.18's `fs/proc_namespace.c`,
- * `fs/proc/namespaces.c`, `fs/nsfs.c`, `fs/namespace.c` and `kernel/exit.c`, and seen live on
- * 6.18 (threads of exiting processes reading `EINVAL` with `ns/mnt` `ENOENT` in state `R`).
+ * can't be read, while one that can't be read for any other reason (`EACCES` from an LSM, say, with
+ * its namespace still held) still counts. Checked against Linux 6.18's `fs/proc_namespace.c`,
+ * `fs/proc/namespaces.c`, `fs/nsfs.c`, `fs/namespace.c` and `kernel/exit.c`, and seen live on 6.18
+ * (threads of exiting processes reading `EINVAL` with `ns/mnt` `ENOENT` in state `R`).
  */
 function noMountNs(fs: Pick<ProcReader, 'link'>, dir: string): boolean {
   try {
@@ -504,16 +505,18 @@ function othersProcess(fs: Pick<ProcReader, 'owner'>, dir: string, uid: number |
  * `ns/mnt`, read again after the `mountinfo` and counted only if unchanged, so a pid reused in
  * between never stands for a namespace it did not read). A process whose own entry can't be read,
  * for any reason (`EINVAL` once its main thread has exited while other threads run; even `ENOENT`,
- * which the kernel also returns for a while as a leader thread exits with others still running),
- * is read through its threads (`/proc/<pid>/task/<tid>`) until one reads; one whose threads can't
- * be listed because it has vanished (`ENOENT`, `ESRCH`), or whose every thread is a zombie or has
- * already dropped its mount namespace as it exits (`noMountNs`, #403), is left out. A process
- * that still exists but can't be read through any thread is left out too when another user owns
- * it (`stat` of `/proc/<pid>`; with `hidepid` no other user's process can be read, and one that
- * can't be listed is never seen). Undefined, meaning unknown (every path counts as held), when a
- * process of this user's (`uid`; or of anyone, when the uid or the owner can't be told) can't be
- * read through any thread, when no table was read at all, or when this process's own mount
- * namespace can't be read or was not among those read. Throws only if `proc` can't be listed.
+ * which the kernel also returns for a while as a leader thread exits with others still running), is
+ * read through its threads (`/proc/<pid>/task/<tid>`) until one reads; one whose threads can't be
+ * listed because it has vanished (`ENOENT`, `ESRCH`), or whose every thread is a zombie or has
+ * already dropped its mount namespace as it exits (`noMountNs`, #403), is left out, once its own
+ * entry, read again after its threads, reads nothing either (a non-leader thread that execs takes
+ * the leader's tid, so the entry then names it). A process that still exists but can't be read
+ * through any thread is left out too when another user owns it (`stat` of `/proc/<pid>`; with
+ * `hidepid` no other user's process can be read, and one that can't be listed is never seen).
+ * Undefined, meaning unknown (every path counts as held), when a process of this user's (`uid`; or
+ * of anyone, when the uid or the owner can't be told) can't be read through any thread, when no
+ * table was read at all, or when this process's own mount namespace can't be read or was not among
+ * those read. Throws only if `proc` can't be listed.
  */
 export function liveMountinfo(
   proc = '/proc',
@@ -573,7 +576,14 @@ export function liveMountinfo(
       }
       if (r === 'failed' && !dead(join(at, 'task', t))) live = true;
     }
-    if (!read && live && !notMine(at)) return undefined;
+    if (read) continue;
+    // A non-leader thread that execs takes the leader's tid once the leader has exited
+    // (`de_thread`): a scan that saw the leader exiting and then the exec'ing thread's old tid
+    // gone missed the live process, which its own entry now names (#403).
+    const again = readAt(at);
+    if (again === 'read') continue;
+    if (again === 'failed' && !dead(at)) live = true;
+    if (live && !notMine(at)) return undefined;
   }
   if (texts.length === 0 || !seen.has(own)) return undefined;
   return texts;
