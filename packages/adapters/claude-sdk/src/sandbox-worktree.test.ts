@@ -390,6 +390,12 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
             expect(tree(base).get(join('repo', '.git', 'config.lock'))).toBe('file 0 444');
             expect(liveMountCheck()(lock)).toBe(true);
           }
+          /** Every `*.lock` under the main repo's `.git`, at any depth. */
+          const gitLocks = () =>
+            [...tree(base).keys()].filter(
+              (p) => p.startsWith(`repo${sep}.git${sep}`) && p.endsWith('.lock'),
+            );
+          console.log(`#395 ${kind}: locks in the main .git after the kill: ${gitLocks()}`);
           // The command still runs, under bubblewrap: its mount points are live.
           const held = processesIn(base);
           expect(held.length).toBeGreaterThan(0);
@@ -418,6 +424,9 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           writeFileSync(record, JSON.stringify(owner));
           expect(sweepClaudeTmpdirs(short, home)).toBe(1);
           expect(readdirSync(short)).toEqual([]);
+          // The accepted `.git` entries are filtered out below, so check the locks here: none is
+          // left anywhere in the main `.git` (#395).
+          expect(gitLocks()).toEqual([]);
           if (kind === 'linked worktree') {
             // The sweep removed the lock, so `git config` writes to the main repo work again.
             expect(existsSync(lock)).toBe(false);

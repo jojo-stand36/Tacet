@@ -12,7 +12,7 @@ import {
   statSync,
   unlinkSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 /**
  * Paths in a checkout that Claude Code's Linux sandbox (on with the scrub, #150) protects, and
@@ -264,12 +264,13 @@ export interface ResidueCleanup {
  * those entries and the listed directories that hold one (an earlier try's `skipped`: a listed
  * parent such as `~/.local` was kept only because the held entry was in it). Also the empty
  * read-only `config.lock` in the repo's common git dir, by the stricter rule of
- * `removeSandboxConfigLock` (#395).
+ * `removeSandboxConfigLock` (#395; `open` is its open-file check).
  */
 export function removeSandboxResidue(
   r: SandboxResidue,
   mounted: MountCheck = liveMountCheck(),
   only?: ReadonlySet<string>,
+  open: OpenCheck = liveOpenCheck(),
 ): ResidueCleanup {
   const removed: string[] = [];
   const skipped: string[] = [];
@@ -302,7 +303,7 @@ export function removeSandboxResidue(
   if (r.configLockDir !== undefined) {
     const lock = join(r.configLockDir, 'config.lock');
     if (only === undefined || only.has(lock)) {
-      const done = removeSandboxConfigLock(r.configLockDir, mounted);
+      const done = removeSandboxConfigLock(r.configLockDir, mounted, open);
       if (done === 'removed') removed.push(lock);
       else if (done === 'held') skipped.push(lock);
     }
@@ -314,25 +315,40 @@ export function removeSandboxResidue(
  * Remove the `config.lock` a session that died mid-command left in the repo's common git dir
  * `gitDir` (#395): Claude Code's sandbox write-denies it (`So()`'s list, and the scrub's `nLs()`
  * for the original cwd's `.git`), so while a command runs bubblewrap mounts `/dev/null` on an empty
- * 0444 file there, and a Claude Code that dies mid-command leaves it, after which every `git config`
- * write to the repo fails ("could not lock config file"). The caller vouches that `gitDir` had no
- * `config.lock` at the start of the session. Removed only while `gitDir` is a real directory (never
- * a symlink, nor reached through one) and the lock is a regular file (not a link) of 0 bytes with
- * no write bit in its mode: git creates its own lock writable (`O_CREAT | O_EXCL`, mode 0666 less
- * the umask) and writes the new config into it, so a lock git holds is never removed. One that is
- * a mount point in a live process's mount namespace (`mounted`) is `held`: a sandboxed command
- * still runs, as for `removeSandboxPlaceholders`. Renamed aside and checked again there before it
- * is unlinked (`removeEmptyFile`). Returns what it did; errors keep the lock.
+ * 0444 file there, and a Claude Code that dies mid-command leaves it, after which each
+ * `git config` write to the repo fails ("could not lock config file"). The caller vouches that
+ * `gitDir` had no `config.lock` at the start of the session. Removed only while `gitDir` is a
+ * real directory (never a symlink, nor reached through one) and the lock is a regular file (not a link) of this
+ * user's, of 0 bytes, with no write bit in its mode, that no live process has open (`open`, by
+ * default every `/proc/<pid>/fd`; a check that throws keeps it) and that is not a mount point in a
+ * live process's mount namespace (`mounted`; if it is, it is `held`: a sandboxed command still
+ * runs, as for `removeSandboxPlaceholders`). Mode and size alone would not do: git creates its lock
+ * with `O_CREAT | O_EXCL` and mode 0666 less the umask, so under `umask 0222` (or on a file system
+ * that forces modes) a live git's lock is also 0444 and empty until it writes the new config into
+ * it; but git holds it open from creating it until it closes it just before the rename (seen with
+ * git 2.43). What is left: a lock its holder has closed but not yet renamed or removed, one a tool
+ * creates and opens only later (not git's way), and one held by another user's process (root's, for
+ * a user who is not root), whose open files this user can't read. Each such lock is also 0444 and
+ * empty only under a `umask` with every write bit set or on a file system that forces modes.
+ * Renamed aside and checked again there (the same file, still a lock by this rule) before it is
+ * unlinked (`removeEmptyFile`). A crash between the two leaves an empty `.tacet-rm-<hex>` in
+ * `gitDir`, and a lock that changed meanwhile while its name was taken again is kept as
+ * `config.lock.tacet-kept-<hex>`: git ignores both. Returns what it did; errors keep the lock.
  */
 export function removeSandboxConfigLock(
   gitDir: string,
   mounted: MountCheck = liveMountCheck(),
+  open: OpenCheck = liveOpenCheck(),
+  /** This process's uid; null where there is none to tell (nothing is removed then). */
+  uid: number | null = process.getuid?.() ?? null,
 ): 'removed' | 'held' | 'kept' {
-  if (!isRealDir(gitDir)) return 'kept';
+  if (!isRealDir(gitDir) || uid === null) return 'kept';
   const lock = join(gitDir, 'config.lock');
-  const sandboxLock = (st: Stats) => st.isFile() && st.size === 0 && (st.mode & 0o222) === 0;
+  const sandboxLock = (st: Stats) =>
+    st.isFile() && st.size === 0 && (st.mode & 0o222) === 0 && st.uid === uid;
   try {
-    if (!sandboxLock(lstatSync(lock))) return 'kept';
+    const first = lstatSync(lock);
+    if (!sandboxLock(first)) return 'kept';
     let held: boolean;
     try {
       held = mounted(lock);
@@ -340,7 +356,15 @@ export function removeSandboxConfigLock(
       held = true;
     }
     if (held) return 'held';
-    return removeEmptyFile(lock, sandboxLock) ? 'removed' : 'kept';
+    let inUse: boolean;
+    try {
+      inUse = open({ dev: first.dev, ino: first.ino });
+    } catch {
+      inUse = true;
+    }
+    if (inUse) return 'kept';
+    const same = (st: Stats) => sandboxLock(st) && st.dev === first.dev && st.ino === first.ino;
+    return removeEmptyFile(lock, same) ? 'removed' : 'kept';
   } catch {
     return 'kept';
   }
@@ -402,6 +426,31 @@ function gone(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ESRCH';
 }
 
+/** Whether a thread whose table can't be read holds nothing any more: gone, a zombie or dead. */
+function deadThread(fs: Pick<ProcReader, 'read'>, dir: string): boolean {
+  try {
+    const stat = fs.read(join(dir, 'stat'));
+    const state = stat.slice(stat.lastIndexOf(')') + 1).trim()[0];
+    return state === 'Z' || state === 'X';
+  } catch (err) {
+    return gone(err);
+  }
+}
+
+/**
+ * Whether a process that can't be read may be ignored: another user's (`stat` of `/proc/<pid>`,
+ * which the kernel gives to root for a process that is not dumpable), or gone meanwhile. Never
+ * where this process's uid can't be told (`uid` null).
+ */
+function othersProcess(fs: Pick<ProcReader, 'owner'>, dir: string, uid: number | null): boolean {
+  if (uid === null) return false;
+  try {
+    return fs.owner(dir) !== uid;
+  } catch (err) {
+    return gone(err);
+  }
+}
+
 /**
  * The `mountinfo` of every mount namespace a live process is in (#391), once per namespace (by
  * `ns/mnt`, read again after the `mountinfo` and counted only if unchanged, so a pid reused in
@@ -449,25 +498,8 @@ export function liveMountinfo(
     texts.push(text);
     return 'read';
   };
-  /** Whether a thread whose table can't be read holds no namespace: gone, a zombie or dead. */
-  const dead = (dir: string): boolean => {
-    try {
-      const stat = fs.read(join(dir, 'stat'));
-      const state = stat.slice(stat.lastIndexOf(')') + 1).trim()[0];
-      return state === 'Z' || state === 'X';
-    } catch (err) {
-      return gone(err);
-    }
-  };
-  /** Whether a process that can't be read may be ignored: another user's, or gone meanwhile. */
-  const notMine = (dir: string): boolean => {
-    if (uid === null) return false;
-    try {
-      return fs.owner(dir) !== uid;
-    } catch (err) {
-      return gone(err);
-    }
-  };
+  const dead = (dir: string) => deadThread(fs, dir);
+  const notMine = (dir: string) => othersProcess(fs, dir, uid);
   for (const n of fs.list(proc)) {
     if (!/^\d+$/.test(n)) continue;
     const at = join(proc, n);
@@ -537,6 +569,129 @@ export function liveMountCheck(
     },
     unknown: () => unknown,
   });
+}
+
+/** A file as `lstat` names it: the device and inode the open-file check looks for (#395). */
+export interface FileId {
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Whether a file (`FileId`) is open in a live process now (#395), or that can't be told: either
+ * way it must be kept. A check that throws counts as open.
+ */
+export type OpenCheck = (file: FileId) => boolean;
+
+/** How `liveOpenCheck` reads `/proc`: `ProcReader`'s calls, and `id`, the device and inode. */
+export interface FdReader extends Pick<ProcReader, 'list' | 'read' | 'owner'> {
+  id(path: string): FileId;
+}
+
+const NODE_FD: FdReader = {
+  list: (p) => readdirSync(p),
+  read: (p) => readFileSync(p, 'utf8'),
+  owner: (p) => statSync(p).uid,
+  id: (p) => {
+    const st = statSync(p);
+    return { dev: st.dev, ino: st.ino };
+  },
+};
+
+/**
+ * An `OpenCheck` over the live processes' open files (#395): each question walks every
+ * `/proc/<pid>/fd/*` and compares the device and inode each names (`stat` through the link) with
+ * the file's. A process whose own `fd` can't be listed (its main thread has exited while other
+ * threads run, say) is read through its threads' (`/proc/<pid>/task/<tid>/fd`); one that has
+ * vanished, or whose threads are all zombies, is left out, and so, as for `liveMountinfo`, is one
+ * that can't be read and that another user owns (`hidepid`, or a process that is not dumpable,
+ * whose `/proc` entry the kernel gives to root), or that has permitted capabilities this process
+ * lacks (`CapPrm` in its `status`: the kernel shows a process's open files only to one with at
+ * least its capabilities, so a container's init, say, counts as another user's). A process of this user's (`uid`; anyone's, when
+ * that can't be told) that still exists but can't be read counts as holding it, as does a `proc`
+ * that can't be listed. Off Linux, where there is no such `/proc`, everything counts as open.
+ */
+export function liveOpenCheck(
+  proc = '/proc',
+  fs: FdReader = NODE_FD,
+  uid: number | null = process.getuid?.() ?? null,
+  platform: NodeJS.Platform = process.platform,
+): OpenCheck {
+  if (platform !== 'linux') return () => true;
+  /** A process's permitted capabilities, from its `status`; undefined if they can't be read. */
+  const caps = (dir: string): bigint | undefined => {
+    try {
+      const m = /^CapPrm:\s*([0-9a-f]+)$/m.exec(fs.read(join(dir, 'status')));
+      return m?.[1] === undefined ? undefined : BigInt(`0x${m[1]}`);
+    } catch {
+      return undefined;
+    }
+  };
+  return (file) => {
+    const mine = caps(join(proc, 'self'));
+    /**
+     * Whether a process that can't be read may be left out: another user's, or one with
+     * capabilities this process lacks, whose open files the kernel shows only to a process with
+     * at least its capabilities (a container's init, say), so it counts as another user's.
+     */
+    const ignorable = (at: string): boolean => {
+      if (othersProcess(fs, at, uid)) return true;
+      const theirs = caps(at);
+      return mine !== undefined && theirs !== undefined && (theirs & ~mine) !== 0n;
+    };
+    /** One fd table: holds the file, does not, gone, or not read. */
+    const holds = (fdDir: string): 'yes' | 'no' | 'gone' | 'failed' => {
+      let fds: string[];
+      try {
+        fds = fs.list(fdDir);
+      } catch (err) {
+        return gone(err) ? 'gone' : 'failed';
+      }
+      for (const fd of fds) {
+        try {
+          const id = fs.id(join(fdDir, fd));
+          if (id.dev === file.dev && id.ino === file.ino) return 'yes';
+        } catch (err) {
+          // Closed meanwhile; anything else leaves the table unread.
+          if (!gone(err)) return 'failed';
+        }
+      }
+      return 'no';
+    };
+    let pids: string[];
+    try {
+      pids = fs.list(proc);
+    } catch {
+      return true;
+    }
+    for (const n of pids) {
+      if (!/^\d+$/.test(n)) continue;
+      const at = join(proc, n);
+      const own = holds(join(at, 'fd'));
+      if (own === 'yes') return true;
+      if (own === 'no') continue;
+      let tids: string[];
+      try {
+        tids = fs.list(join(at, 'task'));
+      } catch (err) {
+        if (gone(err) || ignorable(at)) continue;
+        return true;
+      }
+      let read = false;
+      let live = false;
+      for (const t of tids) {
+        const r = holds(join(at, 'task', t, 'fd'));
+        if (r === 'yes') return true;
+        if (r === 'no') {
+          read = true;
+          break;
+        }
+        if (r === 'failed' && !deadThread(fs, join(at, 'task', t))) live = true;
+      }
+      if (!read && live && !ignorable(at)) return true;
+    }
+    return false;
+  };
 }
 
 /**
@@ -666,22 +821,28 @@ export function residueRecord(r: SandboxResidue): ResidueRecord {
 
 /**
  * A residue snapshot read back from a record, or undefined if it is not one. The record lives in
- * the temp root, where a sandboxed command or any process of the user's can write (#390), so it
- * is checked: every directory absolute and every `before` entry a name its list has; its HOME the
+ * the temp root, where a sandboxed command or any process of the user's can write (#390), so it is
+ * checked: every directory absolute and every `before` entry a name its list has; its HOME the
  * sweeping adapter's own (`home`, compared after symlinks; none on both sides, or the same); the
  * checkout and HOME real directories (never a symlink, nor reached through one); and its ancestors
  * recomputed from the checkout and HOME as at the start (`residueDirs`), each taking the recorded
  * `before` only when the record has that dir (a dir it names that is not one of them is ignored,
  * one it lacks is skipped). Still trusted: the checkout path (any real directory) and every
  * `before` snapshot. So a forged record naming a dead host can make the sweep remove entries that
- * were there before but are empty, of the listed names only (never one with content, a link, or
- * one behind a symlinked parent), in HOME, in any real directory it names as the checkout (and an
- * empty `.git` there), in that directory's ancestors (below HOME, or below `/` outside it) and in
- * its main checkout. Moving the record out of the sandbox's write roots is tracked with #393.
- * Its `configLockDir` (#395) is taken only when it is the checkout's common git dir worked out
- * again (`gitCommonDir`), so a forged record can also make the sweep remove an empty, read-only
- * `config.lock` (never a writable or non-empty one: git's own) from the common git dir of the
- * real directory it names as the checkout.
+ * were there before but are empty, of the listed names only (never one with content, a link, or one
+ * behind a symlinked parent), in HOME, in any real directory it names as the checkout (and an empty
+ * `.git` there), in that directory's ancestors (below HOME, or below `/` outside it) and in its
+ * main checkout. Moving the record out of the sandbox's write roots is tracked with #393. Its
+ * `configLockDir` (#395) is taken only when it is the checkout's common git dir worked out again
+ * (`gitCommonDir`), or, once the checkout is gone, when it is a git common dir that still lists a
+ * linked worktree at the recorded checkout (`namesGoneWorktree`; then the record yields that lock
+ * and nothing else). That only narrows a forged record so far: a `.git` file planted in any
+ * directory the user can write names, through its `gitdir` and that dir's `commondir`, any
+ * directory as the common git dir (and a planted `HEAD`, `objects/`, `refs/` and
+ * `worktrees/<name>/gitdir` satisfy the second rule). So a forged record naming a dead host can
+ * also make the sweep remove an empty, read-only, regular `config.lock` of this user's that no live
+ * process has open or holds as a mount point (`removeSandboxConfigLock`), in any directory the user
+ * can write.
  */
 export function residueFromRecord(
   o: unknown,
@@ -697,14 +858,25 @@ export function residueFromRecord(
   if (typeof o !== 'object' || o === null) return undefined;
   const rec = o as Partial<Record<keyof ResidueRecord, unknown>>;
   const cwd = dir({ dir: rec.cwd, before: rec.before }, CHECKOUT_RESIDUE);
-  if (!cwd || !isRealDir(cwd.dir)) return undefined;
+  if (!cwd) return undefined;
+  let h: ResidueDir | undefined;
+  if (rec.home !== undefined) {
+    h = dir(rec.home, HOME_PLACEHOLDERS);
+    if (!h || home === undefined || h.dir !== realOr(home) || !isRealDir(h.dir)) return undefined;
+  } else if (home !== undefined) return undefined;
+  const lockDir = rec.configLockDir;
+  if (lockDir !== undefined && (typeof lockDir !== 'string' || !isAbsolute(lockDir))) {
+    return undefined;
+  }
+  // The checkout is gone: only its repo's `config.lock`, where that repo still names it (#395).
+  if (!exists(cwd.dir)) {
+    if (lockDir === undefined || !namesGoneWorktree(lockDir, cwd.dir)) return undefined;
+    return { cwd: cwd.dir, before: cwd.before, configLockDir: lockDir };
+  }
+  if (!isRealDir(cwd.dir)) return undefined;
   const r: SandboxResidue = { cwd: cwd.dir, before: cwd.before };
   if (rec.gitMissing === true) r.gitMissing = true;
-  if (rec.home !== undefined) {
-    const h = dir(rec.home, HOME_PLACEHOLDERS);
-    if (!h || home === undefined || h.dir !== realOr(home) || !isRealDir(h.dir)) return undefined;
-    r.home = h;
-  } else if (home !== undefined) return undefined;
+  if (h) r.home = h;
   if (rec.ancestors !== undefined) {
     if (!Array.isArray(rec.ancestors)) return undefined;
     const recorded = rec.ancestors.map((a) => dir(a, ANCESTOR_PLACEHOLDERS));
@@ -715,11 +887,43 @@ export function residueFromRecord(
       return b !== undefined && isRealDir(d) ? [{ dir: d, before: b }] : [];
     });
   }
-  if (rec.configLockDir !== undefined) {
-    if (typeof rec.configLockDir !== 'string' || !isAbsolute(rec.configLockDir)) return undefined;
-    if (rec.configLockDir === gitCommonDir(r.cwd)) r.configLockDir = rec.configLockDir;
-  }
+  if (lockDir !== undefined && lockDir === gitCommonDir(r.cwd)) r.configLockDir = lockDir;
   return r;
+}
+
+/**
+ * Whether `gitDir` is a repo's common git dir that still lists the linked worktree once checked
+ * out at `cwd`, now gone (#395): a real directory with `HEAD`, `objects/` and `refs/` (none a
+ * link) and a `worktrees/<name>/gitdir` that names `cwd/.git` (or `cwd`), as written or with its
+ * parent's symlinks resolved. `git worktree remove` and `git worktree prune` take that entry away,
+ * and a main checkout's own `.git` goes with it, so none of those is found.
+ */
+export function namesGoneWorktree(gitDir: string, cwd: string): boolean {
+  if (!isRealDir(gitDir)) return false;
+  try {
+    if (!lstatSync(join(gitDir, 'HEAD')).isFile()) return false;
+    if (!lstatSync(join(gitDir, 'objects')).isDirectory()) return false;
+    if (!lstatSync(join(gitDir, 'refs')).isDirectory()) return false;
+    const wanted = new Set([cwd, join(cwd, '.git')]);
+    const worktrees = join(gitDir, 'worktrees');
+    if (!lstatSync(worktrees).isDirectory()) return false;
+    for (const name of readdirSync(worktrees)) {
+      const file = join(worktrees, name, 'gitdir');
+      try {
+        const st = lstatSync(file);
+        if (!st.isFile() || st.size > 4096) continue;
+        const named = readFileSync(file, 'utf8').trim();
+        if (!named) continue;
+        const at = resolve(join(worktrees, name), named);
+        if (wanted.has(at) || wanted.has(join(realOr(dirname(at)), basename(at)))) return true;
+      } catch {
+        // Unreadable: not this one.
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function exists(p: string): boolean {
