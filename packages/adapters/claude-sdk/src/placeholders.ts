@@ -8,6 +8,7 @@ import {
   realpathSync,
   renameSync,
   rmdirSync,
+  type Stats,
   statSync,
   unlinkSync,
 } from 'node:fs';
@@ -199,13 +200,20 @@ export interface SandboxResidue {
   ancestors?: ResidueDir[];
   /** Linux only, where the placeholders were observed; absent when the session has no HOME. */
   home?: ResidueDir;
+  /**
+   * Linux only: the repo's common git dir (`gitCommonDir`, by its real path) when it had no
+   * `config.lock` at the start, so the empty read-only one bubblewrap leaves there when a session
+   * dies mid-command is removed (`removeSandboxConfigLock`, #395).
+   */
+  configLockDir?: string;
 }
 
 /**
- * Snapshot the checkout, its ancestors, the main checkout of a linked worktree and `home` (the
- * HOME the session runs with) before a session under the sandbox starts. All but the checkout
- * only on Linux, where they were observed: elsewhere removing them would risk the races
- * `removeSandboxPlaceholders` narrows for no gain. The checkout and HOME are recorded by their
+ * Snapshot the checkout, its ancestors, the main checkout of a linked worktree, `home` (the
+ * HOME the session runs with) and whether the repo's common git dir has a `config.lock` (#395)
+ * before a session under the sandbox starts. All but the checkout only on Linux, where they were
+ * observed: elsewhere removing them would risk the races `removeSandboxPlaceholders` narrows for
+ * no gain. The checkout and HOME are recorded by their
  * real paths, so the removal can refuse either if a symlink takes its place later.
  */
 export function residueSnapshot(
@@ -225,6 +233,8 @@ export function residueSnapshot(
     const h = realOr(home);
     r.home = { dir: h, before: placeholderSnapshot(h, HOME_PLACEHOLDERS) };
   }
+  const common = gitCommonDir(at);
+  if (common !== undefined && !exists(join(common, 'config.lock'))) r.configLockDir = common;
   return r;
 }
 
@@ -252,7 +262,9 @@ export interface ResidueCleanup {
  * let that command write the path on the host (verified live, #391). Paths are relative to the
  * cwd, `~/` for HOME, absolute for the rest. `only`, in that same form, narrows the removal to
  * those entries and the listed directories that hold one (an earlier try's `skipped`: a listed
- * parent such as `~/.local` was kept only because the held entry was in it).
+ * parent such as `~/.local` was kept only because the held entry was in it). Also the empty
+ * read-only `config.lock` in the repo's common git dir, by the stricter rule of
+ * `removeSandboxConfigLock` (#395).
  */
 export function removeSandboxResidue(
   r: SandboxResidue,
@@ -287,7 +299,51 @@ export function removeSandboxResidue(
     inDir(a.dir, a.before, ANCESTOR_PLACEHOLDERS, (p) => join(a.dir, p));
   }
   if (r.home) inDir(r.home.dir, r.home.before, HOME_PLACEHOLDERS, (p) => join('~', p));
+  if (r.configLockDir !== undefined) {
+    const lock = join(r.configLockDir, 'config.lock');
+    if (only === undefined || only.has(lock)) {
+      const done = removeSandboxConfigLock(r.configLockDir, mounted);
+      if (done === 'removed') removed.push(lock);
+      else if (done === 'held') skipped.push(lock);
+    }
+  }
   return { removed, skipped };
+}
+
+/**
+ * Remove the `config.lock` a session that died mid-command left in the repo's common git dir
+ * `gitDir` (#395): Claude Code's sandbox write-denies it (`So()`'s list, and the scrub's `nLs()`
+ * for the original cwd's `.git`), so while a command runs bubblewrap mounts `/dev/null` on an empty
+ * 0444 file there, and a Claude Code that dies mid-command leaves it, after which every `git config`
+ * write to the repo fails ("could not lock config file"). The caller vouches that `gitDir` had no
+ * `config.lock` at the start of the session. Removed only while `gitDir` is a real directory (never
+ * a symlink, nor reached through one) and the lock is a regular file (not a link) of 0 bytes with
+ * no write bit in its mode: git creates its own lock writable (`O_CREAT | O_EXCL`, mode 0666 less
+ * the umask) and writes the new config into it, so a lock git holds is never removed. One that is
+ * a mount point in a live process's mount namespace (`mounted`) is `held`: a sandboxed command
+ * still runs, as for `removeSandboxPlaceholders`. Renamed aside and checked again there before it
+ * is unlinked (`removeEmptyFile`). Returns what it did; errors keep the lock.
+ */
+export function removeSandboxConfigLock(
+  gitDir: string,
+  mounted: MountCheck = liveMountCheck(),
+): 'removed' | 'held' | 'kept' {
+  if (!isRealDir(gitDir)) return 'kept';
+  const lock = join(gitDir, 'config.lock');
+  const sandboxLock = (st: Stats) => st.isFile() && st.size === 0 && (st.mode & 0o222) === 0;
+  try {
+    if (!sandboxLock(lstatSync(lock))) return 'kept';
+    let held: boolean;
+    try {
+      held = mounted(lock);
+    } catch {
+      held = true;
+    }
+    if (held) return 'held';
+    return removeEmptyFile(lock, sandboxLock) ? 'removed' : 'kept';
+  } catch {
+    return 'kept';
+  }
 }
 
 /**
@@ -510,6 +566,51 @@ export function residueDirs(cwd: string, home: string | undefined): string[] {
 }
 
 /**
+ * The git dirs of the checkout at `cwd` that lie outside it, by their real paths: where its `.git`
+ * is a file (a linked worktree, a submodule, `--separate-git-dir`), the dir it names and that
+ * dir's common dir (`commondir`: the repo's shared `.git`, wherever it is: a main checkout's, a
+ * bare repo, a separate git dir); where `.git` is a link, where it points. Empty for a plain `.git`
+ * dir (inside the checkout) or anything unreadable. Also the narrowing's (#393).
+ */
+export function gitDirs(cwd: string): string[] {
+  const file = join(cwd, '.git');
+  try {
+    const st = lstatSync(file);
+    if (st.isSymbolicLink()) return statSync(file).isDirectory() ? [realpathSync(file)] : [];
+    if (!st.isFile() || st.size > 4096) return [];
+    const m = /^gitdir: (.+?)\r?\n?$/.exec(readFileSync(file, 'utf8'));
+    if (!m?.[1]) return [];
+    const gitdir = realpathSync(resolve(cwd, m[1]));
+    let common = gitdir;
+    try {
+      const named = readFileSync(join(gitdir, 'commondir'), 'utf8').trim();
+      if (named) common = realpathSync(resolve(gitdir, named));
+    } catch {
+      // None: the dir named is its own common dir.
+    }
+    return [...new Set([gitdir, common])];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The repo's common git dir for the checkout at `cwd`, by its real path (#395): its `.git` when
+ * that is a directory (a main checkout), or else the last of `gitDirs` (the `commondir` of the dir
+ * a `.git` file names, wherever it is: a main checkout's `.git`, a bare repo, a separate git dir;
+ * where `.git` is a link, where it points). Undefined when there is none or it can't be read.
+ */
+export function gitCommonDir(cwd: string): string | undefined {
+  try {
+    const dot = join(cwd, '.git');
+    if (lstatSync(dot).isDirectory()) return realpathSync(dot);
+  } catch {
+    return undefined;
+  }
+  return gitDirs(cwd).at(-1);
+}
+
+/**
  * The main checkout of the linked worktree at `cwd`: its `.git` file names the worktree's git
  * dir, whose `commondir` names the repo's `.git` directory, whose parent is the main checkout
  * (checked back: its `.git` is that directory). Undefined for anything else (a plain cwd, a main
@@ -547,6 +648,7 @@ export interface ResidueRecord {
   gitMissing?: boolean;
   ancestors?: { dir: string; before: string[] }[];
   home?: { dir: string; before: string[] };
+  configLockDir?: string;
 }
 
 export function residueRecord(r: SandboxResidue): ResidueRecord {
@@ -558,6 +660,7 @@ export function residueRecord(r: SandboxResidue): ResidueRecord {
       ? { ancestors: r.ancestors.map((a) => ({ dir: a.dir, before: [...a.before] })) }
       : {}),
     ...(r.home ? { home: { dir: r.home.dir, before: [...r.home.before] } } : {}),
+    ...(r.configLockDir !== undefined ? { configLockDir: r.configLockDir } : {}),
   };
 }
 
@@ -575,6 +678,10 @@ export function residueRecord(r: SandboxResidue): ResidueRecord {
  * one behind a symlinked parent), in HOME, in any real directory it names as the checkout (and an
  * empty `.git` there), in that directory's ancestors (below HOME, or below `/` outside it) and in
  * its main checkout. Moving the record out of the sandbox's write roots is tracked with #393.
+ * Its `configLockDir` (#395) is taken only when it is the checkout's common git dir worked out
+ * again (`gitCommonDir`), so a forged record can also make the sweep remove an empty, read-only
+ * `config.lock` (never a writable or non-empty one: git's own) from the common git dir of the
+ * real directory it names as the checkout.
  */
 export function residueFromRecord(
   o: unknown,
@@ -608,6 +715,10 @@ export function residueFromRecord(
       return b !== undefined && isRealDir(d) ? [{ dir: d, before: b }] : [];
     });
   }
+  if (rec.configLockDir !== undefined) {
+    if (typeof rec.configLockDir !== 'string' || !isAbsolute(rec.configLockDir)) return undefined;
+    if (rec.configLockDir === gitCommonDir(r.cwd)) r.configLockDir = rec.configLockDir;
+  }
   return r;
 }
 
@@ -639,15 +750,16 @@ function isRealDir(dir: string): boolean {
 }
 
 /**
- * Remove `full` only if it is still an empty regular file: renamed aside first (atomic), checked
- * there, then removed, or put back without overwriting what may have taken its name meanwhile.
+ * Remove `full` only if it is still an empty regular file (and passes `ok`): renamed aside first
+ * (atomic), checked there, then removed, or put back without overwriting what may have taken its
+ * name meanwhile.
  */
-function removeEmptyFile(full: string): boolean {
+function removeEmptyFile(full: string, ok: (st: Stats) => boolean = () => true): boolean {
   const aside = join(dirname(full), `.tacet-rm-${randomBytes(6).toString('hex')}`);
   renameSync(full, aside);
   try {
     const st = lstatSync(aside);
-    if (st.isFile() && st.size === 0) {
+    if (st.isFile() && st.size === 0 && ok(st)) {
       unlinkSync(aside);
       return true;
     }

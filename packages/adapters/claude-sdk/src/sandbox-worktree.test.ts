@@ -306,7 +306,9 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
    * it, an empty `.git` in a plain cwd). The command it ran keeps running, and bubblewrap still
    * holds them as mount points: the adapter's close keeps them, and the private temp dir with its
    * record, so its protection stays; once the command is gone the sweep removes them by the #263
-   * rule. Linux only: the mount points are bubblewrap's.
+   * rule. Linux only: the mount points are bubblewrap's. In a linked worktree it also leaves an
+   * empty 0444 `config.lock` in the main repo's `.git`, which makes `git config` writes there fail
+   * until the sweep removes it (#395).
    */
   for (const kind of ['linked worktree', 'plain cwd'] as const) {
     it.runIf(process.platform === 'linux')(
@@ -318,8 +320,9 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
         const home = join(base, 'home');
         mkdirSync(home);
         let cwd: string;
+        const repo = join(base, 'repo');
+        const lock = join(repo, '.git', 'config.lock');
         if (kind === 'linked worktree') {
-          const repo = join(base, 'repo');
           mkdirSync(repo);
           const env = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
           const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, env, stdio: 'pipe' });
@@ -382,6 +385,11 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           const leftInCwd = killed.filter(inCwd).map((p) => join(base, p).slice(cwd.length + 1));
           expect(leftInCwd).toEqual(expect.arrayContaining([...SANDBOX_MOUNT_POINTS]));
           if (kind === 'plain cwd') expect(leftInCwd).toContain('.git');
+          // The main repo's `config.lock`, empty and read-only, held while the command runs (#395).
+          if (kind === 'linked worktree') {
+            expect(tree(base).get(join('repo', '.git', 'config.lock'))).toBe('file 0 444');
+            expect(liveMountCheck()(lock)).toBe(true);
+          }
           // The command still runs, under bubblewrap: its mount points are live.
           const held = processesIn(base);
           expect(held.length).toBeGreaterThan(0);
@@ -390,6 +398,7 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           h = undefined;
           // Close keeps what the command holds, and the private dir and its record for the sweep.
           for (const p of SANDBOX_MOUNT_POINTS) expect(existsSync(join(cwd, p)), p).toBe(true);
+          if (kind === 'linked worktree') expect(existsSync(lock)).toBe(true);
           const kept = readdirSync(short);
           expect(kept).toHaveLength(2);
           // The command ends; the host is taken for gone, so the next sweep removes the rest.
@@ -409,6 +418,14 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           writeFileSync(record, JSON.stringify(owner));
           expect(sweepClaudeTmpdirs(short, home)).toBe(1);
           expect(readdirSync(short)).toEqual([]);
+          if (kind === 'linked worktree') {
+            // The sweep removed the lock, so `git config` writes to the main repo work again.
+            expect(existsSync(lock)).toBe(false);
+            execFileSync('git', ['-C', repo, 'config', 'tacet.test', '1'], {
+              env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' },
+              stdio: 'pipe',
+            });
+          }
           const changed = [...tree(base)]
             .filter(([p, v]) => before.get(p) !== v)
             .map(([p]) => p)

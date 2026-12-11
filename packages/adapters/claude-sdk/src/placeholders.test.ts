@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -16,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ANCESTOR_PLACEHOLDERS,
   CHECKOUT_RESIDUE,
+  gitCommonDir,
   HOME_PLACEHOLDERS,
   liveMountCheck,
   liveMountinfo,
@@ -23,6 +26,7 @@ import {
   mountPoints,
   type ProcReader,
   placeholderSnapshot,
+  removeSandboxConfigLock,
   removeSandboxPlaceholders,
   removeSandboxResidue,
   residueDirs,
@@ -823,5 +827,178 @@ describe('the residue record the crash sweep reads (#391)', () => {
       renameSync(`${dir}-real`, dir);
     }
     expect(residueFromRecord(rec, home)).toBeDefined();
+  });
+});
+
+describe("the empty read-only `config.lock` a crash leaves in the repo's git dir (#395)", () => {
+  let root: string;
+  let home: string;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-config-lock-')));
+    home = join(root, 'home');
+    mkdirSync(home);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const none = () => liveMountCheck(() => [''], 'linux');
+  /** What bubblewrap leaves when Claude Code dies mid-command: an empty 0444 file. */
+  const leaveLock = (gitDir: string, content = '', mode = 0o444) => {
+    const lock = join(gitDir, 'config.lock');
+    writeFileSync(lock, content, { flag: 'wx' });
+    chmodSync(lock, mode);
+    return lock;
+  };
+
+  it("finds the repo's common git dir for a main checkout, a linked worktree and a separate one", () => {
+    const { repo, wt } = gitRepo(root);
+    expect(gitCommonDir(repo)).toBe(join(repo, '.git'));
+    expect(gitCommonDir(wt)).toBe(join(repo, '.git'));
+    const sep = join(root, 'sep');
+    const g = join(root, 'g');
+    mkdirSync(sep);
+    mkdirSync(g);
+    writeFileSync(join(sep, '.git'), 'gitdir: ../g\n');
+    expect(gitCommonDir(sep)).toBe(g);
+    expect(gitCommonDir(home)).toBeUndefined();
+  });
+
+  it('removes it after a crash in a linked worktree, and `git config` writes work again', () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    expect(r.configLockDir).toBe(join(repo, '.git'));
+    const lock = leaveLock(join(repo, '.git'));
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const config = () =>
+      execFileSync('git', ['-C', repo, 'config', 'tacet.test', '1'], { env, stdio: 'pipe' });
+    expect(config).toThrow();
+    expect(removeSandboxResidue(r, none()).removed).toContain(lock);
+    expect(existsSync(lock)).toBe(false);
+    expect(config).not.toThrow();
+  });
+
+  it('removes it from a main checkout too', () => {
+    const { repo } = gitRepo(root);
+    const r = residueSnapshot(repo, home, 'linux');
+    const lock = leaveLock(join(repo, '.git'));
+    expect(removeSandboxResidue(r, none()).removed).toContain(lock);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('never removes a lock git holds: one with content, one that is writable', () => {
+    const { repo, wt } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const r = residueSnapshot(wt, home, 'linux');
+    for (const [content, mode] of [
+      ['[core]\n', 0o444],
+      ['', 0o644],
+      ['', 0o600],
+      ['', 0o200],
+      ['', 0o464],
+      ['', 0o446],
+    ] as const) {
+      const lock = leaveLock(gitDir, content, mode);
+      expect(removeSandboxResidue(r, none()).removed, `${mode} ${content}`).toEqual([]);
+      expect(removeSandboxConfigLock(gitDir, none()), `${mode} ${content}`).toBe('kept');
+      expect(existsSync(lock)).toBe(true);
+      expect(lstatSync(lock).mode & 0o777).toBe(mode);
+      rmSync(lock);
+    }
+  });
+
+  it('never removes one that was there when the session started', () => {
+    const { repo, wt } = gitRepo(root);
+    const lock = leaveLock(join(repo, '.git'));
+    const r = residueSnapshot(wt, home, 'linux');
+    expect(r.configLockDir).toBeUndefined();
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('never removes a link, nor a directory, by that name', () => {
+    const { repo, wt } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const r = residueSnapshot(wt, home, 'linux');
+    const target = join(root, 'target');
+    writeFileSync(target, '');
+    chmodSync(target, 0o444);
+    symlinkSync(target, join(gitDir, 'config.lock'));
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(lstatSync(join(gitDir, 'config.lock')).isSymbolicLink()).toBe(true);
+    expect(existsSync(target)).toBe(true);
+    rmSync(join(gitDir, 'config.lock'));
+    mkdirSync(join(gitDir, 'config.lock'));
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(existsSync(join(gitDir, 'config.lock'))).toBe(true);
+  });
+
+  it('keeps one a live command holds as a mount point, and removes it on a later try', () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    const lock = leaveLock(join(repo, '.git'));
+    const held = liveMountCheck(
+      () => [`41 1 0:5 /null ${lock} ro,nosuid shared:2 - devtmpfs udev rw`],
+      'linux',
+    );
+    const first = removeSandboxResidue(r, held);
+    expect(first.skipped).toEqual([lock]);
+    expect(first.removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+    // A check that can't tell keeps it too.
+    expect(
+      removeSandboxConfigLock(
+        join(repo, '.git'),
+        liveMountCheck(() => [], 'linux'),
+      ),
+    ).toBe('held');
+    // The retry of what was held, once the command has ended.
+    const later = removeSandboxResidue(r, none(), new Set(first.skipped));
+    expect(later).toEqual({ removed: [lock], skipped: [] });
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('is not retried for an earlier try that kept other entries only', () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    const lock = leaveLock(join(repo, '.git'));
+    expect(removeSandboxResidue(r, none(), new Set(['.vscode'])).removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('touches nothing in a git dir that became a symlink', () => {
+    const { repo, wt } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const r = residueSnapshot(wt, home, 'linux');
+    renameSync(gitDir, `${gitDir}-real`);
+    symlinkSync(`${gitDir}-real`, gitDir);
+    const lock = leaveLock(`${gitDir}-real`);
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('records nothing off Linux, nor outside a repo', () => {
+    const { wt } = gitRepo(root);
+    expect(residueSnapshot(wt, home, 'darwin').configLockDir).toBeUndefined();
+    expect(residueSnapshot(home, undefined, 'linux').configLockDir).toBeUndefined();
+  });
+
+  it("reads back from the record only as the checkout's own common git dir", () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    const json = (o: unknown) => JSON.parse(JSON.stringify(o)) as unknown;
+    const rec = residueRecord(r);
+    expect(rec.configLockDir).toBe(join(repo, '.git'));
+    expect(residueFromRecord(json(rec), home)).toEqual(r);
+    // A forged record naming another repo's git dir: ignored, so its lock is never touched.
+    const other = join(root, 'other');
+    mkdirSync(join(other, '.git'), { recursive: true });
+    const lock = leaveLock(join(other, '.git'));
+    const forged = residueFromRecord(json({ ...rec, configLockDir: join(other, '.git') }), home);
+    expect(forged).toBeDefined();
+    expect(forged?.configLockDir).toBeUndefined();
+    if (forged) removeSandboxResidue(forged, none());
+    expect(existsSync(lock)).toBe(true);
+    // Not a string, or not absolute: not a record.
+    expect(residueFromRecord(json({ ...rec, configLockDir: 1 }), home)).toBeUndefined();
+    expect(residueFromRecord(json({ ...rec, configLockDir: 'repo/.git' }), home)).toBeUndefined();
   });
 });
