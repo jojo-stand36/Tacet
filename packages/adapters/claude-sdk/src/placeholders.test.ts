@@ -605,6 +605,101 @@ describe('mount points a running sandboxed command holds (#391)', () => {
       expect(liveMountinfo('/p', unlisted)).toBeUndefined();
     });
 
+    it('leaves out an exiting process whose threads have dropped their mount namespace (#403)', () => {
+      // `do_exit` drops a thread's namespaces before it becomes a zombie: still `R`, its
+      // `mountinfo` answers `EINVAL` and its `ns/mnt` link `ENOENT`.
+      const exiting = (at: string): Record<string, Entry> => ({
+        ...unreadable(at, 'R'),
+        [`${at}/ns/mnt`]: fail('ENOENT'),
+      });
+      const fs = fakeProc({
+        ...me(['10', '20', '30']),
+        ...proc(10, OWN, line(1, '/')),
+        ...exiting('/p/20'),
+        '/p/20/task': ['20'],
+        ...exiting('/p/20/task/20'),
+        // A leader already a zombie, its last thread on the way out.
+        ...unreadable('/p/30', 'Z'),
+        '/p/30/task': ['30', '31'],
+        ...unreadable('/p/30/task/30', 'Z'),
+        ...exiting('/p/30/task/31'),
+      });
+      expect(liveMountinfo('/p', fs)?.flatMap(mountPoints)).toEqual(['/']);
+      // A thread still running beside an exiting one is read.
+      const beside = fakeProc({
+        ...me(['10', '40']),
+        ...proc(10, OWN, line(1, '/')),
+        ...exiting('/p/40'),
+        '/p/40/task': ['40', '41'],
+        ...exiting('/p/40/task/40'),
+        '/p/40/task/41/ns/mnt': 'mnt:[2]',
+        '/p/40/task/41/mountinfo': line(2, '/w/.vscode'),
+      });
+      expect(liveMountinfo('/p', beside)?.flatMap(mountPoints)).toEqual(['/', '/w/.vscode']);
+      // A thread that can't be read for another reason still counts, its namespace readable or
+      // not (`EACCES`: an LSM's denial; a thread reaped meanwhile answers `ENOENT` at lookup, or
+      // `EACCES` while its dentry is held, and holds nothing either way): unknown.
+      for (const [code, link] of [
+        ['EACCES', 'mnt:[2]'],
+        ['EACCES', fail('EACCES')],
+        ['EINVAL', fail('EACCES')],
+      ] as const) {
+        const held = fakeProc({
+          ...me(['10', '20']),
+          ...proc(10, OWN, line(1, '/')),
+          ...unreadable('/p/20', 'R', code),
+          '/p/20/task': ['20', '21'],
+          ...exiting('/p/20/task/20'),
+          ...unreadable('/p/20/task/21', 'S', code),
+          '/p/20/task/21/ns/mnt': link,
+        });
+        expect(liveMountinfo('/p', held), code).toBeUndefined();
+      }
+    });
+
+    it("reads a process's own entry again when one of its threads exec'd meanwhile (#403)", () => {
+      // A non-leader thread (21) execs: `de_thread` waits for the leader (20) to exit, then gives
+      // 21 the leader's tid. The scan sees the leader exiting, then tid 21 gone; after the swap
+      // `/p/20` names the thread that exec'd, which reads (`ns`, `mountinfo`) or not.
+      const execd = (ns: Entry, mountinfo: Entry) => {
+        let swapped = false;
+        /** `before` until tid 21 was found gone, `after` from then on. */
+        const swap = (before: Error, after: Entry) => () => {
+          const e = swapped ? after : before;
+          if (e instanceof Error) throw e;
+          return typeof e === 'function' ? e() : (e as string);
+        };
+        return fakeProc({
+          ...me(['10', '20']),
+          ...proc(10, OWN, line(1, '/')),
+          '/p/20/ns/mnt': swap(fail('ENOENT'), ns),
+          '/p/20/mountinfo': swap(fail('EINVAL'), mountinfo),
+          '/p/20/stat': '9 (a) b) R 1 1',
+          '/p/20/task': ['20', '21'],
+          ...unreadable('/p/20/task/20', 'R'),
+          '/p/20/task/20/ns/mnt': fail('ENOENT'),
+          '/p/20/task/21/mountinfo': () => {
+            swapped = true;
+            throw fail('ENOENT');
+          },
+        });
+      };
+      const fs = execd('mnt:[2]', line(2, '/w/.vscode'));
+      expect(liveMountinfo('/p', fs)?.flatMap(mountPoints)).toEqual(['/', '/w/.vscode']);
+      expect(fs.reads).toEqual([
+        '/p/10/mountinfo',
+        '/p/20/mountinfo',
+        '/p/20/task/20/mountinfo',
+        '/p/20/task/21/mountinfo',
+        '/p/20/mountinfo',
+      ]);
+      // Its own entry can't be read the second time either, its namespace still held: unknown.
+      expect(liveMountinfo('/p', execd('mnt:[2]', fail('EACCES')))).toBeUndefined();
+      // Gone by then, or exiting with its namespace dropped: left out, as before.
+      expect(liveMountinfo('/p', execd(fail('ENOENT'), fail('ENOENT')))).toEqual([line(1, '/')]);
+      expect(liveMountinfo('/p', execd(fail('ENOENT'), fail('EINVAL')))).toEqual([line(1, '/')]);
+    });
+
     it('reads through its threads a process whose own entry says it is gone', () => {
       // The kernel answers ENOENT for a while as a leader thread exits with others still running.
       const fs = fakeProc({

@@ -1159,6 +1159,10 @@ describe('MiniConductor: removing worktrees once their task landed (#210)', () =
     const placeholders = (integrator = new GitIntegrator(repo, env)) => ({
       workspaces: manager,
       integrator,
+      // None of these is about mount detection: a check that finds no mount point, not the
+      // host's `/proc`, where another process of the user's exiting meanwhile reads as unknown
+      // and keeps everything (#403).
+      mountCheck: () => () => false,
     });
 
     it('removes them, and nothing else, then records the cancel', async () => {
