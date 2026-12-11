@@ -11,7 +11,11 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
-import { CHECKOUT_RESIDUE, removeSandboxPlaceholders } from '@tacet/adapter-claude-sdk/launch';
+import {
+  CHECKOUT_RESIDUE,
+  type MountCheck,
+  removeSandboxPlaceholders,
+} from '@tacet/adapter-claude-sdk/launch';
 import {
   type AgentEvent,
   type AgentTerminal,
@@ -3749,6 +3753,12 @@ function isOwnTask(id: string, taskId: string): boolean {
 export interface PlaceholderPorts {
   workspaces: Pick<Workspaces, 'get'>;
   integrator: Pick<Integrator, 'tracked'>;
+  /**
+   * @internal Tests only: which paths a live process holds as mount points (#391). Default: the
+   * live mount tables, read once for each checkout. Tests not about mount detection pass one that
+   * finds none, so another process of the user's exiting meanwhile can't make it unknown (#403).
+   */
+  mountCheck?: () => MountCheck;
 }
 
 /**
@@ -3775,7 +3785,7 @@ async function clearCrashPlaceholders(
       const ws = await ports.workspaces.get(s.workspaceId);
       if (!ws) continue;
       const keep = await tracked(ws, s.baseCommit, CHECKOUT_RESIDUE);
-      if (keep) removeSandboxPlaceholders(ws.path, keep);
+      if (keep) removeSandboxPlaceholders(ws.path, keep, undefined, ports.mountCheck?.());
     } catch (err) {
       onError(err, s);
     }

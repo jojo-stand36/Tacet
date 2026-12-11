@@ -165,6 +165,13 @@ describe.runIf(linux)('makeClaudeTmpdir and releaseClaudeTmpdir', () => {
 });
 
 describe.runIf(linux)('sweepClaudeTmpdirs', () => {
+  /**
+   * A mount check that finds no mount point, for the tests not about it: the live one reads the
+   * host's `/proc`, where another process of this user's that is exiting meanwhile can make it
+   * answer unknown (#403).
+   */
+  const noMounts = () => liveMountCheck(() => [''], 'linux');
+
   it('records the residue snapshot it is given (#391)', () => {
     const cwd = join(root, 'cwd');
     mkdirSync(cwd);
@@ -198,7 +205,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     mkdirSync(join(root, 'p', '.claude'));
     const record = residueRecord(residue);
     const live = leftDir('tacet-c-live01', { host: process.pid, ns: ns(), residue: record });
-    expect(sweepClaudeTmpdirs(root, home)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, home, noMounts)).toBe(0);
     // Its host runs: the session may too, so nothing of it is touched.
     for (const f of left) expect(existsSync(f), f).toBe(true);
     rmSync(live, { recursive: true });
@@ -206,12 +213,12 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     const dead = leftDir('tacet-c-dead01', { host: deadPid(), ns: ns(), residue: record });
     // Read by a sweeper whose sessions run with another HOME, or none: its residue is not
     // trusted, and the dir and its record stay for the adapter whose sessions run with it.
-    expect(sweepClaudeTmpdirs(root, join(root, 'p'))).toBe(0);
-    expect(sweepClaudeTmpdirs(root, undefined)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, join(root, 'p'), noMounts)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     for (const f of left) expect(existsSync(f), f).toBe(true);
     expect(existsSync(dead)).toBe(true);
     expect(existsSync(`${dead}.owner`)).toBe(true);
-    expect(sweepClaudeTmpdirs(root, home)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, home, noMounts)).toBe(1);
     expect(existsSync(dead)).toBe(false);
     for (const f of left) expect(existsSync(f), f).toBe(false);
     expect(existsSync(join(cwd, '.git'))).toBe(false);
@@ -259,10 +266,10 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
       ns: ns(),
       residue: residueRecord(residueSnapshot(cwd, home, 'linux')),
     });
-    expect(sweepClaudeTmpdirs(root, home)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, home, noMounts)).toBe(1);
     expect(existsSync(homeless)).toBe(true);
     expect(existsSync(homed)).toBe(false);
-    expect(sweepClaudeTmpdirs(root, undefined)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(1);
     expect(existsSync(homeless)).toBe(false);
   });
 
@@ -312,7 +319,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     expect(sweepClaudeTmpdirs(root, undefined, holding)).toBe(0);
     expect(existsSync(inside)).toBe(true);
     expect(existsSync(`${dir}.owner`)).toBe(true);
-    expect(sweepClaudeTmpdirs(root, undefined, () => liveMountCheck(() => [''], 'linux'))).toBe(1);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(1);
     expect(existsSync(dir)).toBe(false);
     expect(existsSync(`${dir}.owner`)).toBe(false);
   });
@@ -323,7 +330,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
       ns: ns(),
       residue: { cwd: root, before: ['src/x'] },
     });
-    expect(sweepClaudeTmpdirs(root, root)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, root, noMounts)).toBe(1);
     expect(existsSync(dir)).toBe(false);
   });
 
@@ -478,7 +485,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
 
   it("removes a dir whose host is gone, in this namespace, and the dir's record", () => {
     const dir = leftDir('tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
-    expect(sweepClaudeTmpdirs(root)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(1);
     expect(existsSync(dir)).toBe(false);
     expect(existsSync(`${dir}.owner`)).toBe(false);
   });
@@ -487,7 +494,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     const dir = leftDir('.tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
     const live = leftDir('.tacet-c-zZ9yY8', { host: process.pid, ns: ns() });
     const other = leftDir('.tacet-x-aB3dE9', { host: deadPid(), ns: ns() });
-    expect(sweepClaudeTmpdirs(root, undefined, undefined, undefined, true)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts, undefined, true)).toBe(1);
     expect(existsSync(dir)).toBe(false);
     expect(existsSync(`${dir}.owner`)).toBe(false);
     expect(existsSync(live)).toBe(true);
@@ -498,7 +505,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     const plain = leftDir('tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
     const hidden = leftDir('.tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
     // The temp root's sweep leaves a hidden one, and its record, alone.
-    expect(sweepClaudeTmpdirs(root)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(1);
     expect(existsSync(plain)).toBe(false);
     expect(existsSync(hidden)).toBe(true);
     expect(existsSync(`${hidden}.owner`)).toBe(true);
@@ -507,7 +514,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     rmSync(orphan, { recursive: true });
     // HOME's sweep leaves a plain one alone.
     const plain2 = leftDir('tacet-c-qQ1wW2', { host: deadPid(), ns: ns() });
-    expect(sweepClaudeTmpdirs(root, undefined, undefined, undefined, true)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts, undefined, true)).toBe(1);
     expect(existsSync(hidden)).toBe(false);
     expect(existsSync(plain2)).toBe(true);
     expect(existsSync(`${orphan}.owner`)).toBe(true);
@@ -515,19 +522,19 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
 
   it('keeps a dir whose host runs', () => {
     const dir = leftDir('tacet-c-aB3dE9', { host: process.pid, ns: ns() });
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(dir)).toBe(true);
   });
 
   it('keeps a dir from another PID namespace', () => {
     const dir = leftDir('tacet-c-aB3dE9', { host: deadPid(), ns: 'pid:[1]' });
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(dir)).toBe(true);
   });
 
   it('keeps a dir whose record has no namespace', () => {
     const dir = leftDir('tacet-c-aB3dE9', { host: deadPid(), ns: '' });
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(dir)).toBe(true);
   });
 
@@ -541,14 +548,14 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     spawnSync('ln', [real, `${hard}.owner`]);
     const dirRecord = leftDir('tacet-c-dddddd');
     mkdirSync(`${dirRecord}.owner`);
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     for (const p of [linked, hard, dirRecord]) expect(existsSync(p)).toBe(true);
   });
 
   it.runIf(root0)("trusts no record of another user's", () => {
     const dir = leftDir('tacet-c-oooooo', { host: deadPid(), ns: ns() });
     chownSync(`${dir}.owner`, 4242, 4242);
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(dir)).toBe(true);
   });
 
@@ -558,7 +565,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     writeFileSync(`${bad}.owner`, 'not json');
     const old = new Date(Date.now() - 365 * 24 * 3600 * 1000);
     spawnSync('touch', ['-d', old.toISOString(), none, bad]);
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(none)).toBe(true);
     expect(existsSync(bad)).toBe(true);
   });
@@ -571,7 +578,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     const file = join(root, 'tacet-c-cccccc');
     writeFileSync(file, 'x');
     writeFileSync(`${file}.owner`, JSON.stringify(owner));
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     for (const p of [other, longer, review, file]) expect(existsSync(p)).toBe(true);
   });
 
@@ -582,7 +589,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     const link = join(root, 'tacet-c-dddddd');
     symlinkSync(target, link);
     writeFileSync(`${link}.owner`, JSON.stringify({ host: deadPid(), ns: ns() }));
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(readlinkSync(link)).toBe(target);
     expect(readFileSync(join(target, 'keep'), 'utf8')).toBe('x');
   });
@@ -593,14 +600,14 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     writeFileSync(join(outside, 'keep'), 'x');
     const dir = leftDir('tacet-c-eeeeee', { host: deadPid(), ns: ns() });
     symlinkSync(outside, join(dir, 'link'));
-    expect(sweepClaudeTmpdirs(root)).toBe(1);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(1);
     expect(readFileSync(join(outside, 'keep'), 'utf8')).toBe('x');
   });
 
   it.runIf(root0)("keeps another user's dir, even with a dead owner", () => {
     const dir = leftDir('tacet-c-ffffff', { host: deadPid(), ns: ns() });
     chownSync(dir, 4242, 4242);
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(dir)).toBe(true);
   });
 
@@ -609,13 +616,13 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     writeFileSync(join(root, 'tacet-c-gggggg.owner'), owner);
     writeFileSync(join(root, 'tacet-c-gggggg.owner.123'), owner);
     leftDir('tacet-c-hhhhhh', { host: process.pid, ns: ns() });
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(join(root, 'tacet-c-gggggg.owner'))).toBe(false);
     expect(existsSync(join(root, 'tacet-c-gggggg.owner.123'))).toBe(true);
     expect(existsSync(join(root, 'tacet-c-hhhhhh.owner'))).toBe(true);
   });
 
   it('returns 0 for a root that is not there', () => {
-    expect(sweepClaudeTmpdirs(join(root, 'none'))).toBe(0);
+    expect(sweepClaudeTmpdirs(join(root, 'none'), undefined, noMounts)).toBe(0);
   });
 });

@@ -605,6 +605,46 @@ describe('mount points a running sandboxed command holds (#391)', () => {
       expect(liveMountinfo('/p', unlisted)).toBeUndefined();
     });
 
+    it('leaves out an exiting process whose threads have dropped their mount namespace (#403)', () => {
+      // `do_exit` drops a thread's namespaces before it becomes a zombie: still `R`, its
+      // `mountinfo` answers `EINVAL` and its `ns/mnt` link `ENOENT`.
+      const exiting = (at: string): Record<string, Entry> => ({
+        ...unreadable(at, 'R'),
+        [`${at}/ns/mnt`]: fail('ENOENT'),
+      });
+      const fs = fakeProc({
+        ...me(['10', '20', '30']),
+        ...proc(10, OWN, line(1, '/')),
+        ...exiting('/p/20'),
+        '/p/20/task': ['20'],
+        ...exiting('/p/20/task/20'),
+        // A leader already a zombie, its last thread on the way out.
+        ...unreadable('/p/30', 'Z'),
+        '/p/30/task': ['30', '31'],
+        ...unreadable('/p/30/task/30', 'Z'),
+        ...exiting('/p/30/task/31'),
+      });
+      expect(liveMountinfo('/p', fs)?.flatMap(mountPoints)).toEqual(['/']);
+      // A thread that can't be read for another reason still counts, its namespace readable or
+      // not (`EACCES`: an LSM's denial, or a thread gone meanwhile): unknown.
+      for (const [code, link] of [
+        ['EACCES', 'mnt:[2]'],
+        ['EACCES', fail('EACCES')],
+        ['EINVAL', fail('EACCES')],
+      ] as const) {
+        const held = fakeProc({
+          ...me(['10', '20']),
+          ...proc(10, OWN, line(1, '/')),
+          ...unreadable('/p/20', 'R', code),
+          '/p/20/task': ['20', '21'],
+          ...exiting('/p/20/task/20'),
+          ...unreadable('/p/20/task/21', 'S', code),
+          '/p/20/task/21/ns/mnt': link,
+        });
+        expect(liveMountinfo('/p', held), code).toBeUndefined();
+      }
+    });
+
     it('reads through its threads a process whose own entry says it is gone', () => {
       // The kernel answers ENOENT for a while as a leader thread exits with others still running.
       const fs = fakeProc({
