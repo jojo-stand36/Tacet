@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { liveMountCheck } from '@tacet/adapter-claude-sdk/launch';
+import { liveMountCheck, SCRUB_WRITE_ROOTS } from '@tacet/adapter-claude-sdk/launch';
 import { ForkRefusedError, ProfileRefusedError, type SessionHandle } from '@tacet/core';
 import { repoStateDir } from '@tacet/core/node';
 import { EventTap } from '@tacet/core/testing';
@@ -307,11 +307,25 @@ describe('PtyAdapter (fake claude)', () => {
       // HOME short enough for `<HOME>/.tacet-c-XXXXXX/claude-<uid>` to fit Claude's budget.
       const home = realpathSync(mkdtempSync(join(tmpdir(), 'h-')));
       try {
-        const adapter = make({ PATH: bin, HOME: home }, { subprocessScrub: true, tmpRoot: short });
+        const warnings: string[] = [];
+        const adapter = make(
+          { PATH: bin, HOME: home },
+          { subprocessScrub: true, tmpRoot: short, onWarning: (m: string) => warnings.push(m) },
+        );
         const h = await adapter.start({ cwd: join(root, 'wt') });
         const env = fake().opts.env;
         expect(env.TMPDIR).toMatch(new RegExp(`^${short}/tacet-c-[A-Za-z0-9]{6}$`));
-        expect(env.CLAUDE_CODE_TMPDIR).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
+        // A HOME in a scrub root other than /home (the temp dir, here as almost anywhere) gets no
+        // dir: the sandbox's temp dir stays in the temp root, and that is said (#393).
+        const homeRoot = SCRUB_WRITE_ROOTS.find(
+          (r) => existsSync(r) && `${home}/`.startsWith(`${realpathSync(r)}/`),
+        );
+        if (homeRoot) {
+          expect(env.CLAUDE_CODE_TMPDIR).toBe(env.TMPDIR);
+          expect(warnings).toContainEqual(expect.stringMatching(/^HOME .* stays writable instead/));
+        } else {
+          expect(env.CLAUDE_CODE_TMPDIR).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
+        }
         // The narrowing goes in the same settings file as the hooks.
         const settings = fake().settings as {
           hooks: object;

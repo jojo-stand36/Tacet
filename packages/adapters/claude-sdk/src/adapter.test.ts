@@ -28,6 +28,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ClaudeSdkAdapter, type ClaudeSdkAdapterOptions, toPermissionResult } from './adapter.js';
 import { AuthRoutingError } from './auth.js';
 import { ownOwnerDirName } from './mcp-config.js';
+import { SCRUB_WRITE_ROOTS } from './narrow.js';
 import { liveMountCheck } from './placeholders.js';
 
 // Fake values only.
@@ -705,7 +706,8 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
         // HOME short enough for `<HOME>/.tacet-c-XXXXXX/claude-<uid>` to fit Claude's budget.
         const home = realpathSync(mkdtempSync(join(tmpdir(), 'h-')));
         try {
-          const tool = join(home, 'tool', 'bin');
+          // A dot-folder directly in HOME: its prefix is re-opened too (not a `~/work`).
+          const tool = join(home, '.tool', 'bin');
           mkdirSync(tool, { recursive: true });
           const stub = stubQuery();
           const warnings: string[] = [];
@@ -719,10 +721,23 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           // TMPDIR (and the network proxy's sockets) stay in a private dir in the temp root; the
           // sandbox's temp dir, which commands write, goes in HOME, which the read block hides.
           expect(env.TMPDIR).toMatch(new RegExp(`^${short}/tacet-c-[A-Za-z0-9]{6}$`));
+          // But a HOME in a scrub root other than /home (the temp dir, here as almost anywhere)
+          // gets no dir: one there would keep that root writable. The sandbox's temp dir stays
+          // in the temp root, which is left writable, and that is said (#393).
+          const homeRoot = SCRUB_WRITE_ROOTS.find(
+            (r) => existsSync(r) && `${home}/`.startsWith(`${realpathSync(r)}/`),
+          );
           const inHome = env.CLAUDE_CODE_TMPDIR as string;
-          expect(inHome).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
-          expect(statSync(inHome).mode & 0o777).toBe(0o700);
-          expect(existsSync(`${inHome}.owner`)).toBe(true);
+          if (homeRoot) {
+            expect(inHome).toBe(env.TMPDIR);
+            expect(warnings).toContainEqual(
+              expect.stringMatching(/^HOME .* stays writable instead/),
+            );
+          } else {
+            expect(inHome).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
+            expect(statSync(inHome).mode & 0o777).toBe(0o700);
+            expect(existsSync(`${inHome}.owner`)).toBe(true);
+          }
           const settings = opts.settings as {
             permissions: Record<string, unknown>;
             sandbox: { filesystem: { allowRead: string[]; denyWrite: string[] } };
@@ -730,19 +745,19 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           expect(settings.permissions).toEqual({ blockReadsOutsideWorkingDirectories: true });
           // The toolchain on PATH under HOME, and its prefix, re-opened read-only.
           expect(settings.sandbox.filesystem.allowRead.sort()).toEqual(
-            [tool, join(home, 'tool')].sort(),
+            [tool, join(home, '.tool')].sort(),
           );
           // The checkout is under the temp dir here: that root stays writable, and is named.
           if (realpathSync(tmpdir()).startsWith('/tmp/') || realpathSync(tmpdir()) === '/tmp') {
             expect(settings.sandbox.filesystem.denyWrite).not.toContain('/tmp');
-            expect(warnings).toEqual([
+            expect(warnings.filter((w) => !w.startsWith('HOME '))).toEqual([
               expect.stringMatching(/can still write anywhere in \/tmp: it holds the checkout/),
             ]);
           }
           if (existsSync('/var')) expect(settings.sandbox.filesystem.denyWrite).toContain('/var');
           await adapter.close(h);
           expect(readdirSync(short)).toEqual([]);
-          expect(readdirSync(home)).toEqual(['tool']);
+          expect(readdirSync(home)).toEqual(['.tool']);
           // A session without Bash gets neither.
           const plain = stubQuery();
           await sandboxed(plain, [], {
@@ -750,7 +765,7 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           }).start({ cwd: join(root, 'wt') });
           expect(plain.calls[0]?.settings).toBeUndefined();
           expect(plain.calls[0]?.env?.CLAUDE_CODE_TMPDIR).toBe(plain.calls[0]?.env?.TMPDIR);
-          expect(readdirSync(home)).toEqual(['tool']);
+          expect(readdirSync(home)).toEqual(['.tool']);
         } finally {
           rmSync(home, { recursive: true, force: true });
         }

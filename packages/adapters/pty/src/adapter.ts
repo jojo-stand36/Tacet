@@ -8,6 +8,7 @@ import {
   claudeEnvAllow,
   type HeldResidue,
   type MountCheck,
+  mergeSettings,
   refuseSharedCwd,
   releaseClaudeTmpdir,
   releaseSessionResidue,
@@ -369,7 +370,7 @@ export class PtyAdapter implements AgentAdapter {
       sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
       // Those of sessions that may run Bash are in HOME (#393).
       if (env.HOME && isAbsolute(env.HOME)) {
-        sweepClaudeTmpdirs(env.HOME, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
+        sweepClaudeTmpdirs(env.HOME, env.HOME, this.#opts.mountCheck, this.#mountsUnknown, true);
       }
     }
     // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
@@ -479,7 +480,8 @@ export class PtyAdapter implements AgentAdapter {
       const forward = `${shellQuote(process.execPath)} ${shellQuote(forwardScript())} ${shellQuote(hookFile)}`;
       const settingsPath = writeSessionFile(
         `${handle.id}.settings.json`,
-        JSON.stringify({ ...claudeHookSettings({ forward }), ...narrowing }),
+        // Merged deep, the narrowing winning: nothing in the hook settings can undo it (#393).
+        JSON.stringify(mergeSettings(claudeHookSettings({ forward }), narrowing)),
         fileOpts,
       );
       files.push(settingsPath);

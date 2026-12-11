@@ -44,7 +44,7 @@ export const PERMISSION_TIMEOUT_S = 600;
 export function claudeHookSettings(opts: {
   /** Shell command that relays a hook's stdin to the endpoint; the event and timeout are appended. */
   forward: string;
-}): object {
+}): Record<string, unknown> {
   const hooks: Record<string, unknown[]> = {};
   for (const ev of EVENTS) {
     const timeout =

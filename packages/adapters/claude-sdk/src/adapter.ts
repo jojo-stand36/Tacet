@@ -362,7 +362,7 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
       // Those of sessions that may run Bash are in HOME (#393).
       if (env.HOME && isAbsolute(env.HOME)) {
-        sweepClaudeTmpdirs(env.HOME, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
+        sweepClaudeTmpdirs(env.HOME, env.HOME, this.#opts.mountCheck, this.#mountsUnknown, true);
       }
     }
     // What earlier sessions' commands still held at close: tried again before this snapshot (#391).

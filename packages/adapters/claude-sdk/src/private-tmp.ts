@@ -84,7 +84,8 @@ function realPath(p: string): string {
  * dot first for one made in HOME, for a session that may run Bash (#393).
  */
 const PREFIX = 'tacet-c-';
-const NAME = /^\.?tacet-c-[A-Za-z0-9]{6}$/;
+const NAME = /^tacet-c-[A-Za-z0-9]{6}$/;
+const HIDDEN_NAME = /^\.tacet-c-[A-Za-z0-9]{6}$/;
 
 /**
  * The longest `<T>/claude-<uid>` Claude Code uses as its sandbox TMPDIR: past it, it falls back
@@ -335,8 +336,9 @@ function recordHome(residue: unknown): string | undefined {
 
 /**
  * Remove the private temp dirs under `root` that hosts killed before they could clean up left:
- * only a real directory (never a symlink) named `tacet-c-XXXXXX` (or `.tacet-c-XXXXXX`, one made in
- * HOME for a session that may run Bash, #393), owned by this user, whose owner
+ * only a real directory (never a symlink) named `tacet-c-XXXXXX` (with `hidden`,
+ * `.tacet-c-XXXXXX`, as made in HOME for a session that may run Bash, #393: each sweep matches
+ * one name only), owned by this user, whose owner
  * record names a host in this PID namespace that is gone. A dir with no readable record, from
  * another namespace (or where either namespace is unknown), or whose host still runs is kept,
  * whatever its age. Only the host is checked: a Claude Code process that outlived its host (#127)
@@ -360,7 +362,11 @@ export function sweepClaudeTmpdirs(
   /** A check of which paths a live process holds as mount points; the live mount tables. */
   mountCheck: () => MountCheck = () => liveMountCheck(),
   onUnknown?: () => void,
+  /** Sweep `.tacet-c-XXXXXX` (the dirs made in HOME, #393) instead of `tacet-c-XXXXXX`. */
+  hidden = false,
 ): number {
+  const prefix = hidden ? `.${PREFIX}` : PREFIX;
+  const pattern = hidden ? HIDDEN_NAME : NAME;
   let names: string[];
   try {
     names = readdirSync(root);
@@ -372,13 +378,13 @@ export function sweepClaudeTmpdirs(
   let removed = 0;
   let check: MountCheck | undefined;
   for (const name of names) {
-    if (!name.startsWith(PREFIX) && !name.startsWith(`.${PREFIX}`)) continue;
+    if (!name.startsWith(prefix)) continue;
     const path = join(root, name);
     try {
       const st = lstatSync(path);
       if (me !== undefined && st.uid !== me) continue;
       const base = name.endsWith('.owner') ? name.slice(0, -'.owner'.length) : name;
-      if (!NAME.test(base)) continue;
+      if (!pattern.test(base)) continue;
       if (name !== base) {
         // An owner record whose dir is gone.
         if (name === `${base}.owner` && st.isFile() && !existsSync(join(root, base))) {
