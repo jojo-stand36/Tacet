@@ -211,6 +211,8 @@ export async function startStandalone(o: StandaloneOptions): Promise<Standalone>
         store,
         repo: paths.repoId,
         miniId: 'standalone',
+        // `read_task`'s remaining budget by the same cap and spend as the hard caps (#347).
+        config,
         // The escalation gate (#25, ADR-004): the user's own exact precedent, then the
         // Mini-conductor's own reasoning at autonomy medium and high.
         gateTimeoutMs: (b) => gateTimeoutMs(config, effectiveAutonomy(store, config, b.taskId)),

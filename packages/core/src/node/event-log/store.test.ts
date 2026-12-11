@@ -3,9 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { project, type TasksState, tasksProjection } from '../../events/projection.js';
+import {
+  type Projection,
+  project,
+  type TasksState,
+  tasksProjection,
+} from '../../events/projection.js';
 import { EventEnvelope } from '../../schema/envelope.js';
+import { newUlid } from '../../util/ulid.js';
 import { repoStateDir } from '../state-dir.js';
+import { liveReplay } from './live.js';
 import { defaultEventDbPath, type EventStore, openEventStore } from './store.js';
 
 const fixture: Record<string, unknown>[] = readFileSync(
@@ -196,6 +203,10 @@ describe('event log', () => {
     expect(store.query({ typePrefix: 'agent.message' })).toHaveLength(0);
     expect(store.query({ typePrefix: 'agent.usage' })).toHaveLength(4);
     expect(store.replay(tasksProjection)).toEqual(expected);
+    // A compaction that deletes events is counted, for incremental readers (#342).
+    expect(store.meta('compactions')).toBe('1');
+    expect(store.compact({ before: '2026-11-09T13:00:00.000Z' })).toBe(0);
+    expect(store.meta('compactions')).toBe('1');
 
     const raw = new Database(path);
     try {
@@ -203,6 +214,57 @@ describe('event log', () => {
     } finally {
       raw.close();
     }
+  });
+
+  it('deletes every event of the tasks named, and nothing else, counted as a compaction (#334)', () => {
+    store.append(fixture);
+    const ids = [...new Set(fixture.map((e) => (e as { taskId?: string }).taskId))].filter(
+      (t): t is string => t !== undefined,
+    );
+    const [gone, ...kept] = ids;
+    expect(gone).toBeDefined();
+    const before = store.query({ taskId: gone as string }).length;
+    expect(store.compactTasks([])).toBe(0);
+    expect(store.meta('compactions')).toBeUndefined();
+    expect(store.compactTasks([gone as string, 'no-such-task'])).toBe(before);
+    expect(store.query({ taskId: gone as string })).toHaveLength(0);
+    expect(store.count()).toBe(30 - before);
+    for (const t of kept) expect(store.query({ taskId: t }).length).toBeGreaterThan(0);
+    expect(store.meta('compactions')).toBe('1');
+    expect(store.compactTasks([gone as string])).toBe(0);
+    expect(store.meta('compactions')).toBe('1');
+    const reader = openEventStore(path, { readonly: true });
+    try {
+      expect(() => reader.compactTasks(['x'])).toThrow(/read-only/);
+    } finally {
+      reader.close();
+    }
+  });
+
+  it('deletes the events of more tasks than SQLite binds parameters for, in one call (#334)', () => {
+    // Over 32,766 (SQLite's default bound-parameter limit): the ids go as one JSON parameter.
+    const n = 33_500;
+    const ts = '2026-01-01T00:00:00.000Z';
+    const ids = Array.from({ length: n }, (_, i) => `t${i}`);
+    store.append(
+      ids.map((taskId) => ({
+        v: 1,
+        id: newUlid(),
+        ts,
+        source: { kind: 'mini', id: 'mini' },
+        taskId,
+        type: 'task.status',
+        data: { state: 'completed' },
+      })),
+    );
+    expect(store.count()).toBe(n);
+    // Every id but the last ten, and as many again that name no event.
+    const gone = [...ids.slice(0, n - 10), ...ids.map((t) => `${t}-none`)];
+    expect(gone.length).toBeGreaterThan(33_000);
+    expect(store.compactTasks(gone)).toBe(n - 10);
+    expect(store.count()).toBe(10);
+    expect(store.query({}).map((e) => e.envelope.taskId)).toEqual(ids.slice(n - 10));
+    expect(store.meta('compactions')).toBe('1');
   });
 
   it('keeps the worktree registry (workspace.*) through retention (#126)', () => {
@@ -283,5 +345,79 @@ describe('log identity and caller meta (#24)', () => {
     } finally {
       s.close();
     }
+  });
+});
+
+describe('liveReplay (#342, #334)', () => {
+  let store: EventStore;
+  beforeEach(() => {
+    store = openEventStore(':memory:');
+  });
+  afterEach(() => store.close());
+
+  /** `tasksProjection`, counting the events it folds. */
+  const counting = () => {
+    const counter = { folded: 0 };
+    const projection: Projection<TasksState> = {
+      name: 'counting-tasks',
+      initial: tasksProjection.initial,
+      apply(state, e) {
+        counter.folded += 1;
+        return tasksProjection.apply(state, e);
+      },
+    };
+    return { counter, projection };
+  };
+
+  it('folds only the events appended since the last call', () => {
+    const { counter, projection } = counting();
+    store.append(fixture.slice(0, 10));
+    expect(liveReplay(store, projection)).toEqual(project(tasksProjection, envelopes.slice(0, 10)));
+    expect(counter.folded).toBe(10);
+    expect(liveReplay(store, projection)).toEqual(project(tasksProjection, envelopes.slice(0, 10)));
+    expect(counter.folded).toBe(10);
+    store.append(fixture.slice(10));
+    expect(liveReplay(store, projection)).toEqual(expected);
+    expect(counter.folded).toBe(30);
+    // Kept per store: another store's state is its own.
+    const other = openEventStore(':memory:');
+    try {
+      expect(liveReplay(other, projection)).toEqual(tasksProjection.initial());
+    } finally {
+      other.close();
+    }
+  });
+
+  it('folds the whole log again after a compaction deleted events', () => {
+    const { counter, projection } = counting();
+    store.append(fixture);
+    expect(liveReplay(store, projection)).toEqual(expected);
+    expect(counter.folded).toBe(30);
+    const kept = store.query({ taskId: 'task-43' }).length;
+    const others = store.count() - store.query({ taskId: 'task-42' }).length;
+    expect(store.compactTasks(['task-42'])).toBeGreaterThan(0);
+    counter.folded = 0;
+    const after = liveReplay(store, projection);
+    expect(after).toEqual(store.replay(tasksProjection));
+    expect(after.tasks['task-42']).toBeUndefined();
+    expect(after.tasks['task-43']).toEqual(expected.tasks['task-43']);
+    expect(kept).toBeGreaterThan(0);
+    // The refold read every event left, once; then nothing more.
+    expect(counter.folded).toBe(others);
+    liveReplay(store, projection);
+    expect(counter.folded).toBe(others);
+    // And folds incrementally again from there.
+    store.append({
+      v: 1,
+      id: newUlid(),
+      ts: '2026-11-09T12:30:00.000Z',
+      source: { kind: 'mini', id: 'mini' },
+      taskId: 'task-43',
+      type: 'task.status',
+      data: { state: 'completed' },
+    });
+    expect(liveReplay(store, projection).tasks['task-43']?.state).toBe('completed');
+    expect(counter.folded).toBe(others + 1);
+    expect(liveReplay(store, projection)).toEqual(store.replay(tasksProjection));
   });
 });

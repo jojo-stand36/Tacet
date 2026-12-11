@@ -4,10 +4,13 @@ import {
   type EventEnvelope,
   HandoffPacket,
   newUlid,
+  type TacetConfig,
   tasksProjection,
 } from '@tacet/core';
 import type { EventStore, WorkerBinding } from '@tacet/core/node';
-import { rootTasks } from '../gate/gate.js';
+import { budgetLeft, rootBudget } from '../gate/budget.js';
+import { gateIndex, rootOfIn, rootTasks } from '../gate/gate.js';
+import { liveReplay } from '../gate/live.js';
 import type { DecisionSummary, ToolInput, ToolOutput } from './tools.js';
 
 /** A tool failure the worker should see (`isError`), with optional structured detail. */
@@ -103,6 +106,12 @@ export interface EventLogBackendOptions {
    * per `windowMs`. Defaults: `escalate` 6 and `record_decision` 30 per 10 minutes.
    */
   limits?: Partial<Record<LimitedTool, ToolLimit>>;
+  /**
+   * The merged config's `budget` and `pricing`, so `read_task`'s `budgetRemaining` counts the cap
+   * and spend the hard caps use (#347, #356). Without it: the root task's own `budget.usd` against
+   * the ledger's spend at the built-in prices.
+   */
+  config?: Pick<TacetConfig, 'budget' | 'pricing'>;
   /** Extra task constraints for `read_task`, e.g. from repo policy. */
   constraints?: (taskId: string) => string[];
   now?: () => Date;
@@ -209,21 +218,23 @@ export class EventLogBackend implements MiniBackend {
   #decisions(b: WorkerBinding): Decision[] {
     // Task decisions of any task with the same root task (a task's sub-tasks share them, ADR-004
     // A), plus repo-scope precedent from any task.
-    const rootOf = rootTasks(this.#o.store);
+    // From the incremental index (#342): only events appended since the last call are read.
+    const index = gateIndex(this.#o.store);
+    const rootOf = rootOfIn(index);
     const root = rootOf(b.taskId);
-    return this.#o.store
-      .query({ typePrefix: 'decision.recorded' })
-      .flatMap((e) => {
-        const d = Decision.safeParse(e.envelope.data);
-        return d.success ? [d.data] : [];
-      })
-      .filter((d) => d.scope === 'repo' || (d.taskId !== undefined && rootOf(d.taskId) === root));
+    return index.decisions.filter(
+      (d) => d.scope === 'repo' || (d.taskId !== undefined && rootOf(d.taskId) === root),
+    );
   }
 
   async readTask(b: WorkerBinding): Promise<ToolOutput<'read_task'>> {
-    const view = this.#o.store.replay(tasksProjection, { taskId: b.taskId }).tasks[b.taskId];
+    const tasks = liveReplay(this.#o.store, tasksProjection).tasks;
+    const view = tasks[b.taskId];
     if (!view) throw new ToolError('your task is not known to this Mini-conductor');
-    const budget = view.task.budget?.usd;
+    // Budgets are the root task's (the user's), and all its sub-tasks spend them (#347): a Worker
+    // runs on a planner-made sub-task, which has no budget of its own.
+    const root = tasks[rootTasks(this.#o.store)(b.taskId)] ?? view;
+    const budget = rootBudget(this.#o.store, this.#o.config, root.task.budget?.usd, b.taskId);
     const handoffs = this.#events(b, 'handoff.requested');
     const last = handoffs.at(-1)?.data as { packet?: unknown } | undefined;
     const packet = last?.packet !== undefined ? HandoffPacket.safeParse(last.packet) : undefined;
@@ -231,10 +242,7 @@ export class EventLogBackend implements MiniBackend {
       goal: view.task.goal,
       acceptanceCriteria: view.task.acceptanceCriteria,
       constraints: this.#o.constraints?.(b.taskId) ?? [],
-      budgetRemaining:
-        budget === undefined
-          ? null
-          : Math.max(0, Math.round((budget - view.usage.costUsd) * 1e6) / 1e6),
+      budgetRemaining: budgetLeft(budget),
       relevantDecisions: this.#decisions(b).slice(-20).map(summary),
       ...(packet?.success ? { handoff: packet.data } : {}),
     };

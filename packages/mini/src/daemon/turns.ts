@@ -15,17 +15,44 @@ export interface TurnUsage {
   /** Of `inputTokens`, read from and written to the prompt cache (#355). */
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** Of `cacheWriteTokens`, written with a 1-hour lifetime (#371). */
+  cacheWrite1hTokens?: number;
 }
 
 /** The cache counts of `usage`, for a usage report: only those the session reported (#355). */
 export function cacheFields(usage: TurnUsage): {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  cacheWrite1hTokens?: number;
 } {
   return {
     ...(usage.cacheReadTokens ? { cacheReadTokens: usage.cacheReadTokens } : {}),
     ...(usage.cacheWriteTokens ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
+    ...(usage.cacheWrite1hTokens ? { cacheWrite1hTokens: usage.cacheWrite1hTokens } : {}),
   };
+}
+
+/**
+ * Adds one usage report's cache counts to `into` (#355, #371): a sum of turns keeps the split,
+ * and the turns that did not split their writes add none to the 1-hour count.
+ */
+export function addCache(
+  into: { cacheReadTokens?: number; cacheWriteTokens?: number; cacheWrite1hTokens?: number },
+  u: {
+    cacheReadTokens?: number | undefined;
+    cacheWriteTokens?: number | undefined;
+    cacheWrite1hTokens?: number | undefined;
+  },
+): void {
+  if (u.cacheReadTokens) into.cacheReadTokens = (into.cacheReadTokens ?? 0) + u.cacheReadTokens;
+  if (u.cacheWriteTokens) {
+    into.cacheWriteTokens = (into.cacheWriteTokens ?? 0) + u.cacheWriteTokens;
+    // Never more 1-hour writes than the writes they are part of.
+    if (u.cacheWrite1hTokens) {
+      into.cacheWrite1hTokens =
+        (into.cacheWrite1hTokens ?? 0) + Math.min(u.cacheWrite1hTokens, u.cacheWriteTokens);
+    }
+  }
 }
 
 /**
@@ -78,11 +105,7 @@ export function sessionTurns(
         usage.inputTokens += e.inputTokens;
         usage.outputTokens += e.outputTokens;
         usage.costUsd += e.costUsd ?? 0;
-        if (e.cacheReadTokens)
-          usage.cacheReadTokens = (usage.cacheReadTokens ?? 0) + e.cacheReadTokens;
-        if (e.cacheWriteTokens) {
-          usage.cacheWriteTokens = (usage.cacheWriteTokens ?? 0) + e.cacheWriteTokens;
-        }
+        addCache(usage, e);
       } else if (e.t === 'approval.request') {
         const d =
           o.reads !== undefined && READ_TOOLS.has(e.toolName ?? '')

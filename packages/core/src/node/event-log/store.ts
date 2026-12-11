@@ -31,8 +31,18 @@ export interface EventStore {
   query(filter?: EventFilter): StoredEvent[];
   /** Fold matching events, in log order, into a fresh projection state. */
   replay<S>(projection: Projection<S>, filter?: EventFilter): S;
-  /** Apply the retention policy. Returns how many events were deleted. */
+  /**
+   * Apply the retention policy. Returns how many events were deleted. A compaction that deletes
+   * any adds one to the log's `compactions` meta value (`meta('compactions')`, absent before the
+   * first), in the same transaction, so a reader that folds the log incrementally can tell (#342).
+   */
   compact(policy: RetentionPolicy): number;
+  /**
+   * Delete every event of these tasks (by the envelope's `taskId`), whatever its type or age, and
+   * nothing else (#334: a Conductor replica's finished tasks). Returns how many were deleted, and
+   * is counted in `compactions` as `compact` is. The caller decides which tasks may go.
+   */
+  compactTasks(taskIds: readonly string[]): number;
   count(): number;
   /** The highest `seq` written so far, 0 for an empty log. `seq` is never reused. */
   lastSeq(): number;
@@ -43,7 +53,7 @@ export interface AppendOptions {
   /**
    * Values to keep in the log's `meta` table in the same transaction as the events (#24: a
    * replica's cursor with the batch it covers). Keys are the caller's: `x.`-prefixed, so none
-   * can overwrite the log's own (`schema_version`, `compacting`, `log_id`).
+   * can overwrite the log's own (`schema_version`, `compacting`, `compactions`, `log_id`).
    */
   meta?: Readonly<Record<string, string>>;
 }
@@ -255,11 +265,26 @@ function storeOn(db: Database.Database, readonly: boolean): EventStore {
     return db.prepare(sql).all(params) as Row[];
   };
 
+  /** Run a DELETE on `events` the append-only trigger allows, counting it in `compactions`. */
+  const deleting = (run: () => number): number => {
+    db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('compacting', '1')`).run();
+    try {
+      const deleted = run();
+      if (deleted > 0) {
+        db.prepare(
+          `INSERT INTO meta (key, value) VALUES ('compactions', '1')
+           ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`,
+        ).run();
+      }
+      return deleted;
+    } finally {
+      db.prepare(`DELETE FROM meta WHERE key = 'compacting'`).run();
+    }
+  };
   const compactTx = db.transaction((policy: RetentionPolicy): number => {
     const types = policy.dropTypes ?? [...DEFAULT_DROP_TYPES];
     if (types.length === 0) return 0;
-    db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('compacting', '1')`).run();
-    try {
+    return deleting(() => {
       const matches = types.map(
         (_, i) => `(type = @t${i} OR substr(type, 1, length(@t${i}) + 1) = @t${i} || '.')`,
       );
@@ -270,9 +295,17 @@ function storeOn(db: Database.Database, readonly: boolean): EventStore {
       return db
         .prepare(`DELETE FROM events WHERE ts < @before AND (${matches.join(' OR ')})`)
         .run(params).changes;
-    } finally {
-      db.prepare(`DELETE FROM meta WHERE key = 'compacting'`).run();
-    }
+    });
+  });
+  const compactTasksTx = db.transaction((taskIds: readonly string[]): number => {
+    if (taskIds.length === 0) return 0;
+    // One JSON parameter, so no list is too long for SQLite's bound-parameter limit.
+    return deleting(
+      () =>
+        db
+          .prepare(`DELETE FROM events WHERE task_id IN (SELECT value FROM json_each(?))`)
+          .run(JSON.stringify(taskIds)).changes,
+    );
   });
 
   return {
@@ -291,6 +324,10 @@ function storeOn(db: Database.Database, readonly: boolean): EventStore {
     compact: (policy) => {
       if (readonly) throw new Error('event log opened read-only');
       return compactTx(policy);
+    },
+    compactTasks: (taskIds) => {
+      if (readonly) throw new Error('event log opened read-only');
+      return compactTasksTx(taskIds);
     },
     count: () => (db.prepare('SELECT count(*) AS n FROM events').get() as { n: number }).n,
     // AUTOINCREMENT's high-water mark, so a seq compacted away still counts.

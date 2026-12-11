@@ -36,12 +36,13 @@ const call = (
   inputTokens: number,
   outputTokens: number,
   model = 'claude-sonnet-4-5',
-  cache: { read?: number; write?: number } = {},
+  cache: { read?: number; write?: number; write1h?: number } = {},
 ) => ({
   inputTokens,
   outputTokens,
   cacheReadTokens: cache.read ?? 0,
   cacheWriteTokens: cache.write ?? 0,
+  cacheWrite1hTokens: cache.write1h ?? 0,
   contextUsed: inputTokens + outputTokens,
   model,
 });
@@ -133,6 +134,32 @@ describe('TranscriptReader', () => {
     expect(r.read()).toEqual([]);
   });
 
+  it('reads the 1-hour part of the cache writes from `cache_creation` (#371)', () => {
+    const file = join(project(), `${ID}.jsonl`);
+    const r = reader();
+    writeFileSync(
+      file,
+      assistantLine('m1', { input: 3, created: 100, created1h: 60, read: 10, output: 1 }) +
+        // A malformed split: more 1-hour writes than writes. Never more than the writes.
+        assistantLine('m2', { input: 1, created: 5, created1h: 50 }) +
+        // No split on the line: no 1-hour writes.
+        assistantLine('m3', { input: 1, created: 5 }),
+    );
+    expect(r.read()).toEqual([
+      call(113, 1, undefined, { read: 10, write: 100, write1h: 60 }),
+      call(6, 0, undefined, { write: 5, write1h: 5 }),
+      call(6, 0, undefined, { write: 5 }),
+    ]);
+    // A later line of a call already reported adds only its new 1-hour writes.
+    appendFileSync(
+      file,
+      assistantLine('m1', { input: 3, created: 120, created1h: 80, read: 10, output: 2 }),
+    );
+    expect(r.read()).toEqual([
+      { ...call(20, 1, undefined, { write: 20, write1h: 20 }), contextUsed: 135 },
+    ]);
+  });
+
   it('leaves subagent calls out, as the claude-sdk adapter does', () => {
     writeFileSync(
       join(project(), `${ID}.jsonl`),
@@ -156,6 +183,7 @@ describe('TranscriptReader', () => {
         outputTokens: 0,
         cacheReadTokens: 3,
         cacheWriteTokens: 0,
+        cacheWrite1hTokens: 0,
         contextUsed: 3,
         model: undefined,
       },

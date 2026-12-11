@@ -2,13 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Decision, Escalation, redactSecrets } from '@tacet/core';
+import { type Escalation, redactSecrets } from '@tacet/core';
 import { type EventStore, WORKER_MARKER_VAR } from '@tacet/core/node';
 import { z } from 'zod';
 import { type WorkerAdapter, workerRefusal } from '../daemon/ports.js';
 import { unfence } from '../daemon/reply.js';
 import { cacheFields, sessionTurns, type TurnUsage } from '../daemon/turns.js';
-import { normalizeQuestion, rootTasks } from './gate.js';
+import { gateIndex, normalizeQuestion, rootOfIn } from './gate.js';
 
 /**
  * The Mini-conductor's own reasoning step of the escalation gate (#25, ADR-004 B): a session on
@@ -54,20 +54,10 @@ export function reasoningCandidates(
   repo?: string,
 ): Candidate[] {
   if (escalation.taskId === undefined) return [];
-  const raised = new Map<string, Escalation>();
-  for (const e of store.query({ typePrefix: 'escalation.raised' })) {
-    const x = Escalation.safeParse(e.envelope.data);
-    if (x.success) raised.set(x.data.id, x.data);
-  }
-  const decisions: Decision[] = [];
-  const superseded = new Set<string>();
-  for (const e of store.query({ typePrefix: 'decision.recorded' })) {
-    const d = Decision.safeParse(e.envelope.data);
-    if (!d.success) continue;
-    decisions.push(d.data);
-    if (d.data.supersedes !== undefined) superseded.add(d.data.supersedes);
-  }
-  const rootOf = rootTasks(store);
+  // The incremental index (#342): only events appended since the last call are read.
+  const index = gateIndex(store);
+  const { raised, decisions, superseded } = index;
+  const rootOf = rootOfIn(index);
   const root = rootOf(escalation.taskId);
   const want = terms([escalation.question, ...(escalation.options ?? [])].join(' '));
   const scored: { c: Candidate; score: number; order: number }[] = [];
@@ -255,6 +245,7 @@ export interface ReasonResult {
     outputTokens: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    cacheWrite1hTokens?: number;
     costUsd?: number;
     model?: string;
   };

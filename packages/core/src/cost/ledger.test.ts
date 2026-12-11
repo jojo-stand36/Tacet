@@ -11,6 +11,7 @@ describe('priceFor (#35)', () => {
       outputPerMTok: 10,
       cacheReadPerMTok: 0.1,
       cacheWritePerMTok: 2.5,
+      cacheWrite1hPerMTok: 4,
     });
     expect(priceFor('claude-opus-5-5[1m]', BUILTIN_PRICES)?.inputPerMTok).toBe(4);
     // The table holds the dated id; Claude Code may report the undated alias.
@@ -88,6 +89,94 @@ describe('costOf with the cache (#355)', () => {
       (100_000 * 4 + 200_000 * 0.2) / 1e6,
       9,
     );
+  });
+});
+
+describe('costOf with 1-hour cache writes (#371)', () => {
+  const opus = priceFor('claude-opus-5-5', BUILTIN_PRICES);
+  if (!opus) throw new Error('no price');
+
+  it('prices a call with 1-hour cache writes at the 1-hour rate', () => {
+    // Opus 5.5: $4 input, $5 a 5-minute write, $8 a 1-hour write. 1M input: 200k plain, 800k
+    // written, 300k of them for an hour.
+    expect(costOf(opus, 1_000_000, 0, { write: 800_000, write1h: 300_000 })).toBeCloseTo(
+      (200_000 * 4 + 500_000 * 5 + 300_000 * 8) / 1e6,
+      9,
+    );
+    // Through the ledger, from the usage event's own field.
+    const l = project(costLedgerProjection(BUILTIN_PRICES), [
+      usage(
+        {
+          inputTokens: 1_000_000,
+          cacheWriteTokens: 800_000,
+          cacheWrite1hTokens: 300_000,
+          model: 'claude-opus-5-5',
+        },
+        { taskId: 'T' },
+      ),
+    ]);
+    expect(l.tasks.T?.usd).toBeCloseTo(5.7, 9);
+  });
+
+  it('prices usage without the split as before: every write at the 5-minute rate', () => {
+    expect(costOf(opus, 1_000_000, 0, { write: 800_000 })).toBeCloseTo(
+      (200_000 * 4 + 800_000 * 5) / 1e6,
+      9,
+    );
+    const l = project(costLedgerProjection(BUILTIN_PRICES), [
+      usage(
+        { inputTokens: 1_000_000, cacheWriteTokens: 800_000, model: 'claude-opus-5-5' },
+        { taskId: 'T' },
+      ),
+    ]);
+    expect(l.tasks.T?.usd).toBeCloseTo(4.8, 9);
+  });
+
+  it('never counts more 1-hour writes than writes, nor a negative count', () => {
+    expect(costOf(opus, 1_000_000, 0, { write: 100_000, write1h: 500_000 })).toBeCloseTo(
+      (900_000 * 4 + 100_000 * 8) / 1e6,
+      9,
+    );
+    // No writes at all: a 1-hour count alone is no write.
+    expect(costOf(opus, 1_000_000, 0, { write1h: 500_000 })).toBeCloseTo(4, 9);
+    expect(costOf(opus, 1_000_000, 0, { write: 100_000, write1h: -5 })).toBeCloseTo(
+      (900_000 * 4 + 100_000 * 5) / 1e6,
+      9,
+    );
+  });
+
+  it('charges a 1-hour write at the write rate where the price has no 1-hour rate', () => {
+    const p = { inputPerMTok: 1, outputPerMTok: 2, cacheWritePerMTok: 1.25 };
+    expect(costOf(p, 1_000_000, 0, { write: 1_000_000, write1h: 1_000_000 })).toBeCloseTo(1.25, 9);
+    // No write rate either: the input rate.
+    const plain = { inputPerMTok: 1, outputPerMTok: 2 };
+    expect(costOf(plain, 1_000_000, 0, { write: 1_000_000, write1h: 1_000_000 })).toBeCloseTo(1, 9);
+  });
+
+  it('uses the long-context tier’s own 1-hour rate (Haiku 5.5, above 100,000 tokens)', () => {
+    const haiku = priceFor('claude-haiku-5-5', BUILTIN_PRICES);
+    if (!haiku) throw new Error('no price');
+    expect(costOf(haiku, 100_000, 0, { write: 100_000, write1h: 100_000 })).toBeCloseTo(0.02, 9);
+    expect(costOf(haiku, 200_000, 0, { write: 200_000, write1h: 100_000 })).toBeCloseTo(
+      (100_000 * 0.625 + 100_000 * 1) / 1e6,
+      9,
+    );
+  });
+
+  it('has a 1-hour write rate of twice the input rate on every Anthropic price', () => {
+    // The capability matrix's price table: "Cache writes are 1.25x (5m) and 2x (1h) of base
+    // input on every row".
+    const claude = Object.entries(BUILTIN_PRICES).filter(([m]) => m.startsWith('claude-'));
+    expect(claude.length).toBeGreaterThan(0);
+    for (const [model, p] of claude) {
+      for (const rate of [p, ...(p.longContext ? [p.longContext] : [])]) {
+        expect(rate.cacheWrite1hPerMTok, model).toBeCloseTo(rate.inputPerMTok * 2, 9);
+      }
+    }
+    // No other vendor's usage tells a longer write apart, so no other price has the rate.
+    for (const [model, p] of Object.entries(BUILTIN_PRICES)) {
+      if (!model.startsWith('claude-')) expect(p.cacheWrite1hPerMTok, model).toBeUndefined();
+    }
   });
 });
 

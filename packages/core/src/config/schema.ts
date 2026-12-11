@@ -176,11 +176,21 @@ export const TacetConfig = z.strictObject({
       z.strictObject({
         input_per_mtok: z.number().nonnegative(),
         output_per_mtok: z.number().nonnegative(),
+        // Prompt-cache rates (#370): absent, cache reads and writes are charged at the input rate.
+        cache_read_per_mtok: z.number().nonnegative().optional(),
+        cache_write_per_mtok: z.number().nonnegative().optional(),
+        // A 1-hour cache write (#371): absent, charged at the cache write rate.
+        cache_write_1h_per_mtok: z.number().nonnegative().optional(),
         long_context: z
           .strictObject({
             above_input_tokens: z.number().int().positive(),
             input_per_mtok: z.number().nonnegative(),
             output_per_mtok: z.number().nonnegative(),
+            // Absent: the long-context tier's input rate.
+            cache_read_per_mtok: z.number().nonnegative().optional(),
+            cache_write_per_mtok: z.number().nonnegative().optional(),
+            // Absent: this tier's cache write rate, else its input rate.
+            cache_write_1h_per_mtok: z.number().nonnegative().optional(),
           })
           .optional(),
       }),
@@ -293,10 +303,27 @@ export const TacetConfig = z.strictObject({
   /**
    * The Conductor (#23). With `autostart` on, `tacet up` starts a Mini-conductor (`tacet mini`)
    * for each registered repo that has none; one with unfinished tasks refuses to start and is not
-   * retried. Off by default (owner decision on #23). Only the user layer may set it: a repo's
-   * committed config must not make the user's Conductor start processes.
+   * retried. Off by default (owner decision on #23). `finished_task_days` (#334): the Conductor's
+   * replica of a repo's forwarded events keeps a finished task tree (every task of it completed,
+   * failed, canceled or rejected) until its last event is that many days old, then deletes all of
+   * its events; unfinished work is never pruned. 0 keeps finished tasks forever. Only the user
+   * layer may set either: a repo's committed config must not make the user's Conductor start
+   * processes or decide what it keeps.
    */
-  conductor: z.strictObject({ autostart: z.boolean() }).partial().optional(),
+  conductor: z
+    .strictObject({
+      autostart: z.boolean(),
+      finished_task_days: z
+        .number()
+        .int()
+        .min(0)
+        .max(36500)
+        .describe(
+          "Days the Conductor's replicas keep a finished task tree after its last event (at most 36500); 0 keeps them forever",
+        ),
+    })
+    .partial()
+    .optional(),
 });
 /** One config file as written: every key is optional. */
 export type TacetConfig = z.infer<typeof TacetConfig>;
@@ -320,7 +347,7 @@ export const DEFAULT_CONFIG = {
     verify_fix_attempts: 2,
   },
   worktrees: { remove_merged: true, idle_days: 7 },
-  conductor: { autostart: false },
+  conductor: { autostart: false, finished_task_days: 30 },
 } satisfies TacetConfig;
 
 /** Checks that only make sense on the merged result. */

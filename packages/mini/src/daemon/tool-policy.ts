@@ -198,6 +198,31 @@ export type ToolDecision =
  *
  * Reasons never contain a path outside the worktree: they are recorded in `worker.*` events.
  *
+ * Policies see a search (Glob, Grep) by where it starts, as written and after symlinks, with a
+ * Glob pattern's literal directories. No link below the start is followed (#344): Claude Code's
+ * Grep and Glob run ripgrep without `--follow` (and with `--no-config`), so they follow a symlink
+ * given as their start but none they meet while walking, to a directory or a file; and Glob
+ * matches its pattern case-sensitively (`--glob`) on names as walked, so on a case-sensitive file
+ * system `LINK/*` reaches nothing through `link`, as `inside` finds no `LINK`. Verified in the
+ * Claude Code 2.1.319 and 2.1.318 binaries and run with their own ripgrep 14.1.1
+ * (docs/adapters/capability-matrix.md). So a link below the start (`dir/l2 -> ../secrets`,
+ * searched from `dir`) needs no walk here. A link in a Glob pattern's literal directories is
+ * matched on its target although Glob does not enter it either: more refusals, never fewer. A
+ * Claude Code that walks links would need a walk here; `daemon-claude.test.ts` fails if the
+ * pinned binary starts to.
+ *
+ * Glob's pattern is read by ripgrep as a gitignore line: a leading `!` is an exclude and a leading
+ * `#` a comment (`!nothing/*` and `#x` list everything below the start), and a pattern without a
+ * `/` inside matches at any depth (`key.txt` lists `secrets/key.txt`). Those are matched on their
+ * whole start (#387).
+ *
+ * Glob also drops a relative pattern's leading directories, never its last segment, when they
+ * repeat the end of its absolute search path (or cwd) and are not real, non-symlink directories
+ * there (`O7o`/`D7o`: from `src`, `src/secret*` lists `secret*` in `src`, not `src/src/secret*`;
+ * from a checkout named `wt`, `wt/secrets/*` lists `secrets/*`). A search is matched on each such
+ * shorter pattern too, compared with the path as written and after symlinks, whether or not Glob
+ * drops it (#385).
+ *
  * Checked when the request is decided, not when the tool runs: safe only while a Worker cannot
  * create a symlink or hard link between the two (no Bash, no link-making tool; #206). Revisit
  * before any such tool is allowed.
@@ -275,13 +300,18 @@ export function decideToolRequest(req: ToolRequest, worktree: string): ToolDecis
   const reason = redactSecrets(`${name} inside the worktree (${where})`);
   if (spec.writes || spec.needsPath) return { allow: true, reason, paths: both };
   // A search reads everything below where it starts: a Glob pattern's literal directories
-  // narrow that (`secrets/*` starts at `secrets`). Known limit: a symlink further below a start
-  // is not followed here, so a search that walks through one is matched on its start only (#344).
+  // narrow that (`secrets/*` starts at `secrets`). The tools do not walk a symlink below their
+  // start (no `--follow`; see the doc comment), so nothing below it is followed here (#344).
   const from = both.length ? both : [''];
   const pattern =
     typeof fields.pattern === 'string' && spec.globs.includes('pattern') ? fields.pattern : '';
+  // ripgrep reads the pattern as a gitignore line (#387): a leading `!` is an exclude and a
+  // leading `#` a comment, so `!nothing/*` and `#x` list everything, and a pattern with no `/`
+  // but a trailing one matches at any depth (`key.txt` lists `secrets/key.txt`). Those are matched
+  // on their whole start; only a pattern with a `/` inside is anchored where it starts.
+  const anchored = !/^[!#]/.test(pattern) && pattern.replace(/\/+$/, '').includes('/');
   const lead: string[] = [];
-  for (const seg of pattern.split('/')) {
+  for (const seg of anchored ? pattern.split('/') : []) {
     if (seg === '.') continue;
     if (seg === '' || /[*?[\]]/.test(seg)) break;
     lead.push(seg);
@@ -293,6 +323,31 @@ export function decideToolRequest(req: ToolRequest, worktree: string): ToolDecis
   const real = inside(root, worktree, [...(base ? base.split(sep) : []), ...lead].join('/'), false);
   if (typeof real !== 'string') return refuse(`${name}: pattern directory cannot be checked`);
   const roots = [slash(real), ...from.map((r) => [r, ...lead].filter((x) => x !== '').join('/'))];
+  // Glob drops a pattern's leading directories when they repeat the end of its search path and
+  // are not real, non-symlink directories there, never the pattern's last segment (from `src`,
+  // `src/secret*` lists `secret*` in `src`; #385). It compares with the path as written, resolved
+  // against its cwd (the checkout's real path); the other spellings are kept as a superset, and a
+  // drop is matched whether or not it happens: more roots only add refusals.
+  const writtenBase = written.length ? (written[0] as string) : '';
+  const abs = [
+    ...new Set([worktree, root].flatMap((w) => [join(w, base), join(w, writtenBase)])),
+  ].map((a) => a.split(sep).filter((x) => x !== ''));
+  const allLiteral = pattern.split('/').filter((x) => x !== '.').length === lead.length;
+  for (let y = 1; y <= (allLiteral ? lead.length - 1 : lead.length); y++) {
+    const head = lead.slice(0, y);
+    if (!abs.some((a) => a.length >= y && head.every((seg, i) => seg === a[a.length - y + i]))) {
+      continue;
+    }
+    const rest = lead.slice(y);
+    const dropped = inside(
+      root,
+      worktree,
+      [...(base ? base.split(sep) : []), ...rest].join('/'),
+      false,
+    );
+    if (typeof dropped !== 'string') return refuse(`${name}: pattern directory cannot be checked`);
+    roots.push(slash(dropped), ...from.map((r) => [r, ...rest].filter((x) => x !== '').join('/')));
+  }
   return { allow: true, reason, paths: [], roots: [...new Set(roots)] };
 }
 

@@ -67,6 +67,7 @@ import {
   takeProcessLock,
   WORKER_MARKER_VAR,
 } from '@tacet/core/node';
+import { liveReplay, tableLedgerProjection } from '../gate/live.js';
 import { TOOL_NAMES } from '../mcp/tools.js';
 import { reviewFeedback } from '../review/adapter-reviewer.js';
 import { reviewConfigProblem } from '../review/config.js';
@@ -98,6 +99,7 @@ import {
 } from './prompts.js';
 import { blockedByFailure, pickReady, type SchedulableSubtask } from './scheduler.js';
 import { decideToolRequest } from './tool-policy.js';
+import { addCache } from './turns.js';
 
 export interface MiniConductorOptions {
   store: EventStore;
@@ -223,6 +225,8 @@ export interface AsideUsage {
   /** Of `inputTokens`, read from and written to the prompt cache (#355). */
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** Of `cacheWriteTokens`, written with a 1-hour lifetime (#371). */
+  cacheWrite1hTokens?: number;
   costUsd?: number;
   model?: string;
 }
@@ -693,6 +697,7 @@ export class MiniConductor {
     const charge = (u: AsideUsage) => {
       used.inputTokens += u.inputTokens;
       used.outputTokens += u.outputTokens;
+      addCache(used, u);
       if (u.costUsd !== undefined) used.costUsd = (used.costUsd ?? 0) + u.costUsd;
       if (u.model !== undefined) used.model = u.model;
     };
@@ -1858,14 +1863,13 @@ export class MiniConductor {
 
   /** The cap on a budget instance, or undefined when there is none: a raise wins, then config. */
   #capFor(scope: BudgetScope, key: string): number | undefined {
-    const v = this.#state();
-    return capOf(
-      v.ledger,
-      scope,
-      key,
-      this.#o.config.budget,
-      scope === 'task' ? v.tasks[key]?.task.budget?.usd : undefined,
-    );
+    // Folded on from the last call (#342), as in `#overBudget`, not a whole view of the log.
+    const ledger = liveReplay(this.#o.store, tableLedgerProjection(this.#pricing));
+    const usd =
+      scope === 'task'
+        ? liveReplay(this.#o.store, tasksProjection).tasks[key]?.task.budget?.usd
+        : undefined;
+    return capOf(ledger, scope, key, this.#o.config.budget, usd);
   }
 
   /**
@@ -1889,7 +1893,9 @@ export class MiniConductor {
    * as exceeded stays so until the user raises it, even if the config raises it meanwhile.
    */
   #overBudget(taskId: string): Omit<BudgetExceeded, 'escalationId'> | undefined {
-    const { ledger } = this.#state();
+    // The ledger alone, folded on from the last check (#342): the gate asks this on every
+    // escalation, and a whole view of the log is more than it needs.
+    const ledger = liveReplay(this.#o.store, tableLedgerProjection(this.#pricing));
     const root = rootTaskId(taskId);
     const now = this.#now().toISOString();
     const day = now.slice(0, 10);
@@ -1922,7 +1928,8 @@ export class MiniConductor {
    * cap.
    */
   #headroom(taskId: string): { headroom?: NonNullable<ProfileInput['headroom']> } {
-    const { ledger } = this.#state();
+    // The same fold `#capFor` reads, so spend and cap agree.
+    const ledger = liveReplay(this.#o.store, tableLedgerProjection(this.#pricing));
     const root = rootTaskId(taskId);
     const now = this.#now().toISOString();
     const day = now.slice(0, 10);

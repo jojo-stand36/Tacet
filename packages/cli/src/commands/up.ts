@@ -70,6 +70,10 @@ export async function up(io: Io, o: UpOptions): Promise<number> {
     stateDir,
     runDir: run,
     onError: (m) => io.err(`conductor: ${terminalSafe(m)}`),
+    // Replica retention (#334): the user layer's `conductor.finished_task_days`, default 30.
+    ...(config.conductor?.finished_task_days !== undefined
+      ? { retention: { finishedTaskDays: config.conductor.finished_task_days } }
+      : {}),
     ...(config.conductor?.autostart
       ? {
           autostart: {

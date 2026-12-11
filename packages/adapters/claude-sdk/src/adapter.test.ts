@@ -726,15 +726,21 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
     const { adapter, h, tap } = await session(stub, { model: 'requested-model' });
     const ev = (event: object, parent: string | null = null) =>
       stub.out.push({ type: 'stream_event', parent_tool_use_id: parent, event });
-    const start = (model: string) =>
+    const start = (model: string, split?: object | null) =>
       ev({
         type: 'message_start',
         message: {
           model,
-          usage: { input_tokens: 5, cache_read_input_tokens: 3, cache_creation_input_tokens: 2 },
+          usage: {
+            input_tokens: 5,
+            cache_read_input_tokens: 3,
+            cache_creation_input_tokens: 2,
+            ...(split !== undefined ? { cache_creation: split } : {}),
+          },
         },
       });
-    start('served-model-a');
+    // The 5-minute / 1-hour split of the writes (#371); the second call has none.
+    start('served-model-a', { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 1 });
     ev({ type: 'message_delta', usage: { output_tokens: 4 } });
     // A subagent's call is not counted here (result.usage excludes subagents too).
     ev(
@@ -742,10 +748,13 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
       'toolu_x',
     );
     ev({ type: 'message_delta', usage: { output_tokens: 99 } }, 'toolu_x');
-    start('served-model-b');
+    // A null split, then one that claims more 1-hour writes than writes (#371).
+    start('served-model-b', null);
     ev({ type: 'message_delta', usage: { output_tokens: 5 } });
+    start('served-model-c', { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 9 });
+    ev({ type: 'message_delta', usage: { output_tokens: 6 } });
     stub.out.push(result(0.25));
-    await usages(tap, 3);
+    await usages(tap, 4);
     const usage = tap.events.filter((e) => e.t === 'usage');
     expect(usage).toEqual([
       {
@@ -755,6 +764,8 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
         // Of the input, read from and written to the cache (#355).
         cacheReadTokens: 3,
         cacheWriteTokens: 2,
+        // Of the writes, those with a 1-hour lifetime (#371).
+        cacheWrite1hTokens: 1,
         contextUsed: 14,
         contextMax: 100,
         model: 'served-model-a',
@@ -774,10 +785,23 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
       },
       {
         t: 'usage',
+        inputTokens: 10,
+        outputTokens: 6,
+        cacheReadTokens: 3,
+        cacheWriteTokens: 2,
+        // Never more 1-hour writes than writes.
+        cacheWrite1hTokens: 2,
+        contextUsed: 16,
+        contextMax: 100,
+        model: 'served-model-c',
+        source: 'reported',
+      },
+      {
+        t: 'usage',
         inputTokens: 0,
         outputTokens: 0,
         costUsd: 0.25,
-        contextUsed: 15,
+        contextUsed: 16,
         contextMax: 100,
         model: 'requested-model',
         source: 'estimated',
