@@ -171,4 +171,67 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
       rmSync(short, { recursive: true, force: true });
     }
   });
+
+  it('leaves no .git in a cwd that had none (#358)', { timeout: 120_000 }, async () => {
+    // Claude Code 2.1.319 under the scrub write-denies `<original cwd>/.git/hooks` and the like
+    // whether or not `.git` exists, so on Linux bubblewrap makes an empty `.git` there while each
+    // command runs and removes it after (capability matrix, "Sandbox temp dir and placeholders").
+    const base = join(root, 'plain-358');
+    const home = join(base, 'home');
+    const cwd = join(base, 'p', 'cwd');
+    mkdirSync(home, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+    const gitEntries = (dir: string): string[] =>
+      readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((p) =>
+        p.split('/').includes('.git'),
+      );
+    const adapter = new ClaudeSdkAdapter({
+      authRoute: 'api_key',
+      baseEnv: {
+        PATH: process.env.PATH,
+        HOME: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        ANTHROPIC_BASE_URL: api.url,
+        ANTHROPIC_API_KEY: 'sk-ant-sandbox-placeholder-0000000000000',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_AUTOUPDATER: '1',
+      },
+      mcpConfigDir: join(base, 'run'),
+      sdkOptions: { settingSources: [] },
+      tmpRoot: short,
+    });
+    try {
+      const h = await adapter.start({ cwd });
+      let seen = '';
+      let leftWhileOpen: string[] = [];
+      try {
+        const tap = new EventTap(adapter.events(h));
+        const from = api.requests.length;
+        await adapter.send(h, {
+          text: 'RUN_CMD echo hi > f; test -d .git && echo "command sees .git"; echo done',
+        });
+        const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000);
+        if (req.event.t !== 'approval.request') throw new Error('no approval');
+        await adapter.respond(h, req.event.id, { kind: 'allow_once', persist: false });
+        await tap.waitFor((e) => e.t === 'status' && e.state === 'idle', 60_000, req.index + 1);
+        seen = api.requests.slice(from).find((r) => r.toolOutput)?.toolOutput ?? '(no output)';
+        // After the command, with the session still open.
+        leftWhileOpen = [...gitEntries(base), ...gitEntries(short)];
+      } finally {
+        await adapter.close(h);
+      }
+      const left = [...gitEntries(base), ...gitEntries(short)];
+      console.log(`#358 .git in a plain cwd on ${process.platform}\n${seen}\nleft: ${left}`);
+      expect(seen).toContain('done');
+      if (process.platform === 'linux') {
+        // Nothing named `.git` in the cwd, above it (up to the test's own dir), in HOME or in
+        // the temp dir, after the command or after close (macOS: not run).
+        expect(leftWhileOpen).toEqual([]);
+        expect(left).toEqual([]);
+      }
+    } finally {
+      rmSync(short, { recursive: true, force: true });
+    }
+  });
 });
