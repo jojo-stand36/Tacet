@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
-import { removeSandboxPlaceholders, SANDBOX_PLACEHOLDERS } from '@tacet/adapter-claude-sdk/launch';
+import { CHECKOUT_RESIDUE, removeSandboxPlaceholders } from '@tacet/adapter-claude-sdk/launch';
 import {
   type AgentEvent,
   type AgentTerminal,
@@ -342,11 +342,11 @@ const CANNOT_COMMIT: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * An empty file at one of the paths Claude Code's Linux sandbox leaves placeholders at (#263),
- * in a checkout that sandbox ran in.
+ * An empty file at one of the paths Claude Code's Linux sandbox leaves placeholders (#263) or,
+ * when it dies mid-command, mount points (#391) at, in a checkout that sandbox ran in.
  */
 function isSandboxPlaceholder(run: Run, path: string): boolean {
-  if (!CLAUDE_SANDBOXED.has(run.adapterId) || !SANDBOX_PLACEHOLDERS.includes(path)) return false;
+  if (!CLAUDE_SANDBOXED.has(run.adapterId) || !CHECKOUT_RESIDUE.includes(path)) return false;
   try {
     const st = lstatSync(join(run.workspace.path, path));
     return st.isFile() && st.size === 0;
@@ -3451,7 +3451,7 @@ export class MiniConductor {
    * Remove the empty placeholders Claude Code's sandbox left in the checkouts of sessions that
    * never closed (a crash), which their adapter removes only at a close (#263). Only for those
    * adapters, after the sessions' processes are ended, and never a path the checkout's base
-   * commit or its HEAD has (none at all when its HEAD cannot be told): what is removed is each `SANDBOX_PLACEHOLDERS` entry that is still an empty file
+   * commit or its HEAD has (none at all when its HEAD cannot be told): what is removed is each `CHECKOUT_RESIDUE` entry (placeholders and mount points, #391) that is still an empty file
    * or directory (`removeSandboxPlaceholders`), as the adapter's close would have.
    */
   async #removeCrashPlaceholders(): Promise<void> {
@@ -3755,7 +3755,8 @@ export interface PlaceholderPorts {
  * Remove the empty placeholders Claude Code's sandbox left in the checkouts of `sessions` that
  * never closed (no `worker.ended`: a crash), which their adapter removes only at a close (#263).
  * Only for those adapters, and never a path the checkout's base commit or its HEAD has (none at
- * all when that cannot be told): each `SANDBOX_PLACEHOLDERS` entry still an empty file or
+ * all when that cannot be told): each `CHECKOUT_RESIDUE` entry (placeholders and the mount points a
+ * session that died mid-command leaves, #391) still an empty file or
  * directory goes (`removeSandboxPlaceholders`), as the adapter's close would have. The caller
  * must have ended the sessions' processes. A failure is passed to `onError`, per session.
  */
@@ -3773,7 +3774,7 @@ async function clearCrashPlaceholders(
     try {
       const ws = await ports.workspaces.get(s.workspaceId);
       if (!ws) continue;
-      const keep = await tracked(ws, s.baseCommit, SANDBOX_PLACEHOLDERS);
+      const keep = await tracked(ws, s.baseCommit, CHECKOUT_RESIDUE);
       if (keep) removeSandboxPlaceholders(ws.path, keep);
     } catch (err) {
       onError(err, s);

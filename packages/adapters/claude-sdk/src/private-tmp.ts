@@ -13,6 +13,12 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  removeSandboxResidue,
+  residueFromRecord,
+  residueRecord,
+  type SandboxResidue,
+} from './placeholders.js';
 
 /**
  * Where Claude Code's Linux sandbox may write and leave placeholders, and how Tacet keeps that
@@ -82,10 +88,15 @@ const NAME = /^tacet-c-[A-Za-z0-9]{6}$/;
  */
 export const CLAUDE_TMP_BUDGET = 44;
 
-/** Who made a private temp dir: the host process, in this PID namespace. */
+/**
+ * Who made a private temp dir: the host process, in this PID namespace; and what the session's
+ * sandbox may leave elsewhere and what was there before it started, so that the sweep can remove
+ * it for a host that died (#391).
+ */
 interface TmpOwner {
   host: number;
   ns: string;
+  residue?: SandboxResidue;
 }
 
 function pidNamespace(): string {
@@ -117,11 +128,13 @@ function uid(): number | undefined {
  * the sweep. Claude Code then keeps its own files and sandbox placeholders in
  * `<dir>/claude-<uid>`, apart from every other session's. No dir on any platform but Linux, where
  * this was not verified; none, with a warning, when that path would be longer than Claude's
- * budget (it would fall back to the shared dir anyway).
+ * budget (it would fall back to the shared dir anyway). `residue`, the session's snapshot, goes
+ * into the owner record, for the sweep to remove what a session whose host died left (#391).
  */
 export function makeClaudeTmpdir(
   root = tmpdir(),
   platform: NodeJS.Platform = process.platform,
+  residue?: SandboxResidue,
 ): { dir?: string; warning?: string } {
   if (platform !== 'linux') return {};
   const probe = join(root, `${PREFIX}XXXXXX`, `claude-${uid() ?? 0}`);
@@ -134,7 +147,12 @@ export function makeClaudeTmpdir(
   try {
     chmodSync(dir, 0o700);
     const tmp = `${dir}.owner.${process.pid}`;
-    writeFileSync(tmp, JSON.stringify({ host: process.pid, ns: pidNamespace() }), {
+    const record = {
+      host: process.pid,
+      ns: pidNamespace(),
+      ...(residue ? { residue: residueRecord(residue) } : {}),
+    };
+    writeFileSync(tmp, JSON.stringify(record), {
       mode: 0o600,
       flag: 'wx',
     });
@@ -193,9 +211,17 @@ function readOwner(dir: string, me: number | undefined): TmpOwner | undefined {
   try {
     const st = lstatSync(`${dir}.owner`);
     if (!st.isFile() || st.nlink !== 1 || (me !== undefined && st.uid !== me)) return undefined;
-    const o = JSON.parse(readFileSync(`${dir}.owner`, 'utf8')) as Partial<TmpOwner>;
-    if (!Number.isInteger(o.host) || typeof o.ns !== 'string') return undefined;
-    return o as TmpOwner;
+    const o = JSON.parse(readFileSync(`${dir}.owner`, 'utf8')) as {
+      host?: unknown;
+      ns?: unknown;
+      residue?: unknown;
+    };
+    if (typeof o.host !== 'number' || !Number.isInteger(o.host) || typeof o.ns !== 'string') {
+      return undefined;
+    }
+    // A residue that does not read back is left alone; the dir itself still goes.
+    const residue = o.residue === undefined ? undefined : residueFromRecord(o.residue);
+    return { host: o.host, ns: o.ns, ...(residue ? { residue } : {}) };
   } catch {
     return undefined;
   }
@@ -207,8 +233,11 @@ function readOwner(dir: string, me: number | undefined): TmpOwner | undefined {
  * record names a host in this PID namespace that is gone. A dir with no readable record, from
  * another namespace (or where either namespace is unknown), or whose host still runs is kept,
  * whatever its age. Only the host is checked: a Claude Code process that outlived its host (#127)
- * may still be writing in a dir this removes. A record whose dir is
- * gone goes too. Returns how many dirs were removed; never throws.
+ * may still be writing in a dir this removes. Before the dir goes, what that session's sandbox
+ * left in its checkout, the checkout's ancestors, the main checkout and HOME, as its record
+ * names, is removed by the rule of `removeSandboxResidue` (#391): a session whose host died never
+ * closed, so its close never did. A record whose dir is gone goes too. Returns how many dirs were
+ * removed; never throws.
  */
 export function sweepClaudeTmpdirs(root = tmpdir()): number {
   let names: string[];
@@ -238,6 +267,13 @@ export function sweepClaudeTmpdirs(root = tmpdir()): number {
       if (!st.isDirectory()) continue;
       const owner = readOwner(path, me);
       if (!owner?.ns || !here || owner.ns !== here || running(owner.host)) continue;
+      if (owner.residue) {
+        try {
+          removeSandboxResidue(owner.residue);
+        } catch {
+          // Only ever leaves an empty entry in place.
+        }
+      }
       releaseClaudeTmpdir(path);
       if (!existsSync(path)) removed++;
     } catch {

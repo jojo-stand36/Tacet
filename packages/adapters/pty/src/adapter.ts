@@ -342,7 +342,8 @@ export class PtyAdapter implements AgentAdapter {
     // The sandbox makes its cwd a write root and leaves placeholders there: never a shared dir.
     if (scrub) refuseSharedCwd(cwd, base, keyed.HOME);
     // The sandbox the scrub turns on leaves empty placeholders in the checkout and the HOME it
-    // runs with; removed at close (#263).
+    // runs with, and mount points there and above when Claude Code dies mid-command; removed at
+    // close, or by the sweep when the host died (#263, #391).
     const placeholders = scrub ? residueSnapshot(cwd, env.HOME) : undefined;
     // From the user's environment, not the Worker's: where state lives never depends on a session.
     const home = (this.#opts.baseEnv ?? process.env).HOME ?? homedir();
@@ -380,7 +381,8 @@ export class PtyAdapter implements AgentAdapter {
       if (scrub) {
         // Claude Code's own temp files and the sandbox's placeholders in a dir of this
         // session's, not the shared temp dir (#326).
-        const made = makeClaudeTmpdir(this.#opts.tmpRoot);
+        // Its record names what the sandbox may leave, for the sweep after a crash (#391).
+        const made = makeClaudeTmpdir(this.#opts.tmpRoot, undefined, placeholders);
         if (made.warning) this.#opts.onWarning?.(made.warning);
         if (made.dir) {
           tmpDir = made.dir;

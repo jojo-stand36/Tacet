@@ -324,7 +324,8 @@ export class ClaudeSdkAdapter implements AgentAdapter {
     if (scrub) refuseSharedCwd(opts.cwd, base, routed.HOME);
     const env = scrub ? { ...withSubprocessScrub(routed), ...SANDBOX_ENV } : routed;
     // The sandbox the scrub turns on leaves empty placeholders in the checkout and the HOME it
-    // runs with; removed at close (#263).
+    // runs with, and mount points there and above when Claude Code dies mid-command; removed at
+    // close, or by the sweep when the host died (#263, #391).
     const placeholders = scrub ? residueSnapshot(opts.cwd, env.HOME) : undefined;
     // Tacet owns the effort: this variable overrides the `effort` option and later
     // `applyFlagSettings` calls without any sign that it did.
@@ -419,7 +420,8 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       // Claude Code's own temp files and the sandbox's placeholders in a dir of this session's,
       // not the shared temp dir (#326).
       try {
-        const made = makeClaudeTmpdir(this.#opts.tmpRoot);
+        // Its record names what the sandbox may leave, for the sweep after a crash (#391).
+        const made = makeClaudeTmpdir(this.#opts.tmpRoot, undefined, placeholders);
         if (made.warning) this.#opts.onWarning?.(made.warning);
         if (made.dir) {
           tmpDir = made.dir;

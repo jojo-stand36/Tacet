@@ -1,20 +1,24 @@
+import { execFileSync } from 'node:child_process';
 import {
   accessSync,
   constants,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join, sep } from 'node:path';
 import { EventTap } from '@tacet/core/testing';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ClaudeSdkAdapter } from './adapter.js';
+import { SANDBOX_MOUNT_POINTS } from './placeholders.js';
 import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messages-api.js';
 
 const onPath = (name: string) =>
@@ -27,6 +31,55 @@ const onPath = (name: string) =>
     }
   });
 const sandbox = process.platform === 'darwin' || (onPath('bwrap') && onPath('socat'));
+
+/** Every entry under `dir`, never through a link: its kind, size and mode. */
+function tree(dir: string, out = new Map<string, string>(), base = dir): Map<string, string> {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return out;
+  }
+  for (const n of names) {
+    const p = join(dir, n);
+    const st = lstatSync(p);
+    const kind = st.isSymbolicLink() ? 'link' : st.isDirectory() ? 'dir' : `file ${st.size}`;
+    out.set(p.slice(base.length + 1), `${kind} ${(st.mode & 0o777).toString(8)}`);
+    if (st.isDirectory()) tree(p, out, base);
+  }
+  return out;
+}
+
+/** The pids, on Linux, of processes whose working directory is `dir` or below it. */
+function processesIn(dir: string): { pid: number; pgrp: number; exe: string }[] {
+  const out: { pid: number; pgrp: number; exe: string }[] = [];
+  for (const n of readdirSync('/proc')) {
+    if (!/^\d+$/.test(n) || Number(n) === process.pid) continue;
+    try {
+      const cwd = readlinkSync(`/proc/${n}/cwd`);
+      if (cwd !== dir && !cwd.startsWith(`${dir}${sep}`)) continue;
+      const stat = readFileSync(`/proc/${n}/stat`, 'utf8');
+      const pgrp = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+      let exe = '';
+      try {
+        exe = readlinkSync(`/proc/${n}/exe`);
+      } catch {
+        // Gone, or not ours to read.
+      }
+      out.push({ pid: Number(n), pgrp, exe });
+    } catch {
+      // Gone meanwhile.
+    }
+  }
+  return out;
+}
+
+const until = async (ok: () => boolean, ms: number, what: string): Promise<void> => {
+  for (const end = Date.now() + ms; !ok(); ) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+};
 
 /**
  * #150: what Claude Code's sandbox (on with the scrub) does to a Worker's checkout. Real Claude
@@ -237,4 +290,118 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
       rmSync(short, { recursive: true, force: true });
     }
   });
+
+  /**
+   * #391: Claude Code that dies while a sandboxed command runs leaves bubblewrap's mount points
+   * (seen live on 2.1.319: a dozen 0444 entries in the checkout, `.claude/` and `.mcp.json` above
+   * it, an empty `.git` in a plain cwd). The adapter's close removes them by the #263 rule. Linux
+   * only: the mount points are bubblewrap's.
+   */
+  for (const kind of ['linked worktree', 'plain cwd'] as const) {
+    it.runIf(process.platform === 'linux')(
+      `leaves no mount points when Claude Code dies mid-command, in a ${kind} (#391)`,
+      { timeout: 120_000 },
+      async () => {
+        const base = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-391-')));
+        const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+        const home = join(base, 'home');
+        mkdirSync(home);
+        let cwd: string;
+        if (kind === 'linked worktree') {
+          const repo = join(base, 'repo');
+          mkdirSync(repo);
+          const env = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
+          const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, env, stdio: 'pipe' });
+          git('init', '-q', '-b', 'main');
+          writeFileSync(join(repo, 'a.txt'), 'a\n');
+          git('add', 'a.txt');
+          git('-c', 'user.name=t', '-c', 'user.email=t@t.invalid', 'commit', '-q', '-m', 'x');
+          cwd = join(base, 'wts', 'wt');
+          git('worktree', 'add', '-q', cwd);
+        } else {
+          cwd = join(base, 'p', 'cwd');
+          mkdirSync(cwd, { recursive: true });
+        }
+        // Above the test's own dir: the shared temp dir, which may hold them already.
+        const above = ['.claude', '.mcp.json'].filter((n) => !existsSync(join(dirname(base), n)));
+        const before = tree(base);
+        const adapter = new ClaudeSdkAdapter({
+          authRoute: 'api_key',
+          baseEnv: {
+            PATH: process.env.PATH,
+            HOME: home,
+            ANTHROPIC_BASE_URL: api.url,
+            ANTHROPIC_API_KEY: 'sk-ant-sandbox-placeholder-0000000000000',
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+            DISABLE_AUTOUPDATER: '1',
+          },
+          stateDir: join(base, 'state'),
+          mcpConfigDir: join(base, 'run'),
+          sdkOptions: { settingSources: [] },
+          tmpRoot: short,
+        });
+        let h: Awaited<ReturnType<typeof adapter.start>> | undefined;
+        try {
+          h = await adapter.start({ cwd });
+          const tap = new EventTap(adapter.events(h));
+          await adapter.send(h, { text: 'RUN_CMD touch started-mark; sleep 300' });
+          const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000);
+          if (req.event.t !== 'approval.request') throw new Error('no approval');
+          await adapter.respond(h, req.event.id, { kind: 'allow_once', persist: false });
+          // The command runs, under bubblewrap: its mount points are on the host.
+          await until(() => existsSync(join(cwd, 'started-mark')), 60_000, 'the command');
+          const mounted = kind === 'plain cwd' ? '.git' : '.vscode';
+          await until(() => existsSync(join(cwd, mounted)), 10_000, `the ${mounted} mount point`);
+          // Claude Code dies: SIGKILL of its process group, the command left running.
+          const claude = processesIn(cwd).filter(
+            (p) => p.pgrp === p.pid && basename(p.exe) === 'claude',
+          );
+          expect(claude).toHaveLength(1);
+          const pid = claude[0]?.pid ?? 0;
+          process.kill(-pid, 'SIGKILL');
+          await until(() => !existsSync(`/proc/${pid}`), 10_000, 'Claude Code to exit');
+          const killed = [...tree(base).keys()].filter((p) => !before.has(p));
+          // What it left: mount points the cleanup must know (a pin that drops them fails here
+          // and the matrix row gets re-checked).
+          const inCwd = (p: string) => join(base, p).startsWith(`${cwd}${sep}`);
+          const leftInCwd = killed.filter(inCwd).map((p) => join(base, p).slice(cwd.length + 1));
+          expect(leftInCwd).toEqual(expect.arrayContaining([...SANDBOX_MOUNT_POINTS]));
+          if (kind === 'plain cwd') expect(leftInCwd).toContain('.git');
+          await adapter.close(h);
+          h = undefined;
+          const changed = [...tree(base)]
+            .filter(([p, v]) => before.get(p) !== v)
+            .map(([p]) => p)
+            .filter(
+              (p) =>
+                // Tacet's own dirs, and the command's own file.
+                !/^(state|run)(\/|$)/.test(p) &&
+                join(base, p) !== join(cwd, 'started-mark') &&
+                // The main repo's `.git` entries every session leaves: accepted (#391).
+                !p.startsWith(`repo${sep}.git${sep}`) &&
+                // Claude Code adds `**/.claude/.cc-writes/` to the global git excludes file in a
+                // git checkout: content of its own, not a placeholder.
+                !(kind === 'linked worktree' && /^home\/\.config(\/git(\/ignore)?)?$/.test(p)),
+            );
+          console.log(
+            `#391 ${kind}: left after the kill ${killed.length} entries, after close: ${changed}`,
+          );
+          expect(changed).toEqual([]);
+          expect(above.filter((n) => existsSync(join(dirname(base), n)))).toEqual([]);
+        } finally {
+          if (h) await adapter.close(h).catch(() => undefined);
+          // Whatever still runs there (the command Claude Code left), then the dirs.
+          for (const p of processesIn(base)) {
+            try {
+              process.kill(p.pid, 'SIGKILL');
+            } catch {
+              // Gone.
+            }
+          }
+          rmSync(base, { recursive: true, force: true });
+          rmSync(short, { recursive: true, force: true });
+        }
+      },
+    );
+  }
 });

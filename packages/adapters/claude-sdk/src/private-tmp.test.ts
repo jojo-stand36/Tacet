@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { residueRecord, residueSnapshot } from './placeholders.js';
 import {
   CLAUDE_TMP_BUDGET,
   claudeTmpEnv,
@@ -147,6 +148,64 @@ describe.runIf(linux)('makeClaudeTmpdir and releaseClaudeTmpdir', () => {
 });
 
 describe.runIf(linux)('sweepClaudeTmpdirs', () => {
+  it('records the residue snapshot it is given (#391)', () => {
+    const cwd = join(root, 'cwd');
+    mkdirSync(cwd);
+    const residue = residueSnapshot(cwd, undefined, 'linux');
+    const { dir } = makeClaudeTmpdir(root, 'linux', residue);
+    if (!dir) throw new Error('no dir');
+    expect(JSON.parse(readFileSync(`${dir}.owner`, 'utf8'))).toEqual({
+      host: process.pid,
+      ns: ns(),
+      residue: JSON.parse(JSON.stringify(residueRecord(residue))),
+    });
+    releaseClaudeTmpdir(dir);
+  });
+
+  it("removes what a dead host's session left in its checkout and above it (#391)", () => {
+    const cwd = join(root, 'p', 'cwd');
+    const home = join(root, 'home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home);
+    writeFileSync(join(cwd, '.vscode'), 'mine');
+    const residue = residueSnapshot(cwd, home, 'linux');
+    // What a session that died mid-command leaves.
+    const left = [
+      join(cwd, '.github'),
+      join(cwd, '.mcp.json'),
+      join(root, 'p', '.mcp.json'),
+      join(home, '.ssh'),
+    ];
+    for (const f of left) writeFileSync(f, '');
+    mkdirSync(join(cwd, '.git'));
+    mkdirSync(join(root, 'p', '.claude'));
+    const record = residueRecord(residue);
+    const live = leftDir('tacet-c-live01', { host: process.pid, ns: ns(), residue: record });
+    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    // Its host runs: the session may too, so nothing of it is touched.
+    for (const f of left) expect(existsSync(f), f).toBe(true);
+    rmSync(live, { recursive: true });
+    rmSync(`${live}.owner`);
+    const dead = leftDir('tacet-c-dead01', { host: deadPid(), ns: ns(), residue: record });
+    expect(sweepClaudeTmpdirs(root)).toBe(1);
+    expect(existsSync(dead)).toBe(false);
+    for (const f of left) expect(existsSync(f), f).toBe(false);
+    expect(existsSync(join(cwd, '.git'))).toBe(false);
+    expect(existsSync(join(root, 'p', '.claude'))).toBe(false);
+    // The Worker's own, there before: kept.
+    expect(readFileSync(join(cwd, '.vscode'), 'utf8')).toBe('mine');
+  });
+
+  it('still removes the dir of a record whose residue does not read back (#391)', () => {
+    const dir = leftDir('tacet-c-badres', {
+      host: deadPid(),
+      ns: ns(),
+      residue: { cwd: root, before: ['src/x'] },
+    });
+    expect(sweepClaudeTmpdirs(root)).toBe(1);
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it("removes a dir whose host is gone, in this namespace, and the dir's record", () => {
     const dir = leftDir('tacet-c-aB3dE9', { host: deadPid(), ns: ns() });
     expect(sweepClaudeTmpdirs(root)).toBe(1);
