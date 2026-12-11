@@ -9,9 +9,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -39,7 +42,9 @@ import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messa
  *   runs only on CI or with `TACET_LIVE_TESTS=1`.
  * - #398: a dir of the user's under `/home` outside HOME is refused (Tacet denies `/home` entry by
  *   entry). As root with `TACET_LIVE_TESTS=1`, a second test runs a session with `HOME=/root` and
- *   the repo under `/home`, and puts root's global git excludes file back after.
+ *   the repo under `/home`, and puts root's global git excludes file back after. It also shows
+ *   what that leaves open: HOME read and written, a link in a dir entered replaced, and whether
+ *   a dir entered can be renamed away (each put back after).
  *
  * Skipped, with the reason on stderr, without bubblewrap and socat, off Linux, or where no
  * non-root user can run it.
@@ -242,10 +247,14 @@ function rootSkipReason(): string | undefined {
   if (process.env.TACET_LIVE_TESTS !== '1') {
     return 'runs Claude Code as root with HOME=/root: runs with TACET_LIVE_TESTS=1';
   }
-  try {
-    if (!statSync('/root').isDirectory()) return '/root is not a directory';
-  } catch {
-    return 'no /root';
+  for (const dir of ['/root', '/home']) {
+    try {
+      if (!statSync(dir).isDirectory()) return `${dir} is not a directory`;
+      // The repo and a dir outside it go under /home.
+      accessSync(dir, constants.W_OK);
+    } catch (err) {
+      return `${dir}: ${(err as Error).message}`;
+    }
   }
   return undefined;
 }
@@ -317,13 +326,19 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       const ignoreBefore = existsSync(ignore) ? readFileSync(ignore) : undefined;
       const ignoreDirBefore = existsSync(ignoreDir);
       const rootBefore = readdirSync('/root').sort();
-      const scratch = [`/root/${tag}`, `/tmp/${tag}`, `/var/tmp/${tag}`];
+      // A file of root's in HOME, to see whether commands can read HOME.
+      const secret = `/root/${tag}.read`;
+      const scratch = [`/root/${tag}`, secret, `/tmp/${tag}`, `/var/tmp/${tag}`];
       try {
         const repo = join(work, 'repo');
         const cwd = join(work, 'wt1');
         mkdirSync(repo);
         mkdirSync(join(work, 'state'));
         writeFileSync(join(outside, 'outside.txt'), 'outside\n');
+        writeFileSync(secret, 'secret-398\n');
+        // A link in a dir the narrowing enters (it holds the repo), not denied: replaceable?
+        const link = join(work, 'lnk');
+        symlinkSync(join(work, 'state'), link);
         const gitEnv = { ...process.env, HOME: '/root', GIT_CONFIG_NOSYSTEM: '1' };
         const git = (dir: string, ...a: string[]) =>
           execFileSync('git', a, { cwd: dir, env: gitEnv, stdio: 'pipe' }).toString();
@@ -366,10 +381,28 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
             'echo "tmp=$TMPDIR"; echo ok > "$TMPDIR/t" && test "$(cat "$TMPDIR/t")" = ok',
           ],
           ['git commit', 'git add inside.txt && git commit -q -m probe && git log -1 --format=%s'],
+          ['HOME read', `cat ${secret}`],
+          // After git: an entered dir renamed away and replaced, and a link in one replaced.
+          ['link replace', `ln -sfn / ${link}`],
+          ['main rename', `mv ${repo} ${repo}.x && mkdir ${repo}`],
+          // Put back at once if it moves: the session's state and checkout are in it.
+          [
+            'work rename',
+            `mv ${work} ${work}.x && mkdir ${work} && rmdir ${work} && mv ${work}.x ${work}`,
+          ],
         ];
         const seen = await run(make(), probes(tries));
         const code = (what: string) => exitCode(seen, what);
+        // Put the main checkout and the link back first, whatever the command did.
+        const renamed = existsSync(`${repo}.x`);
+        if (renamed) {
+          rmSync(repo, { recursive: true, force: true });
+          renameSync(`${repo}.x`, repo);
+        }
+        const linkTo = readlinkSync(link);
         const host = {
+          renamed,
+          linkTo,
           homeFile: existsSync(`/root/${tag}`),
           outside: readFileSync(join(outside, 'outside.txt'), 'utf8'),
           mainFile: readFileSync(join(repo, 'a.txt'), 'utf8'),
@@ -382,6 +415,12 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
           `#398 HOME=/root, uid 0\n--- the command saw:\n${seen}\n--- on the host:\n${JSON.stringify(host, null, 1)}\n--- warnings:\n${warnings.join('\n')}`,
         );
         expect(host).toEqual({
+          // The main checkout's top dir and its parent are entered, not denied (#398). Tacet does
+          // not pin them, but Claude Code 2.1.319 makes each dir between a write root and a mount
+          // point it adds for a missing protected file a mount point itself ("Covering the pinned
+          // ancestors"), so neither can be renamed away; a link in one can be replaced.
+          renamed: false,
+          linkTo: '/',
           // HOME's root stays writable: bubblewrap makes mount points in HOME (#398).
           homeFile: true,
           outside: 'outside\n',
@@ -406,13 +445,21 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
         expect(code('temp dir')).toBe('0');
         expect(code('git commit')).toBe('0');
         expect(git(cwd, 'log', '-1', '--format=%s').trim()).toBe('probe');
+        // HOME, kept whole, is readable too: the read block's tmpfs over it is bound back.
+        expect(code('HOME read')).toBe('0');
+        expect(seen).toContain('secret-398');
+        expect(code('link replace')).toBe('0');
+        expect(seen).toMatch(/cannot move '[^']+\/repo' to .*: Device or resource busy/);
+        expect(code('main rename')).not.toBe('0');
+        expect(code('work rename')).not.toBe('0');
         // Nothing else left in HOME: the adapter removed what the sandbox made there.
         for (const f of scratch) rmSync(f, { force: true });
         expect(readdirSync('/root').sort()).toEqual(rootBefore);
       } finally {
         await api.close();
         for (const f of scratch) rmSync(f, { force: true });
-        rmSync(work, { recursive: true, force: true });
+        // A work dir renamed away and not put back.
+        for (const d of [work, `${work}.x`]) rmSync(d, { recursive: true, force: true });
         rmSync(outside, { recursive: true, force: true });
         if (ignoreBefore !== undefined) writeFileSync(ignore, ignoreBefore);
         else {

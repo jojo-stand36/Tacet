@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,10 +10,12 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ENTRY_DENY_MAX,
   gitDirs,
   HOME_ROOT,
   homeDenies,
@@ -25,6 +29,22 @@ import { CLAUDE_TMP_BUDGET, releaseClaudeTmpdir } from './private-tmp.js';
 
 const linux = process.platform === 'linux';
 
+/** Dirs that `readdirSync` refuses to list, as for a user without read permission (#398). */
+const unreadable = vi.hoisted(() => new Set<string>());
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  const readdirSync = ((p: Parameters<typeof fs.readdirSync>[0], ...rest: unknown[]) => {
+    if (unreadable.has(String(p))) {
+      throw Object.assign(new Error(`EACCES: permission denied, scandir '${p}'`), {
+        code: 'EACCES',
+      });
+    }
+    // biome-ignore lint/suspicious/noExplicitAny: passes readdirSync's overloads through as is.
+    return (fs.readdirSync as any)(p, ...rest);
+  }) as typeof fs.readdirSync;
+  return { ...fs, readdirSync, default: { ...fs, readdirSync } };
+});
+
 let root: string;
 let home: string;
 let cwd: string;
@@ -37,6 +57,7 @@ beforeEach(() => {
   mkdirSync(cwd);
 });
 afterEach(() => {
+  unreadable.clear();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -185,20 +206,34 @@ describe('narrowedSandbox', () => {
       if (!n) throw new Error('not narrowed');
       expect(n.settings.permissions).toEqual({ blockReadsOutsideWorkingDirectories: true });
       const deny = n.settings.sandbox.filesystem.denyWrite;
-      // The checkout is in the temp dir here: that root is kept, and named.
+      // Nothing denied is the test's dir or above it: HOME and the checkout are in it.
+      for (const d of deny) expect(`${root}/`.startsWith(`${d}/`)).toBe(false);
+      // The checkout is in the temp dir here: that root is denied entry by entry, and named
+      // (HOME first, which is there too), unless it is sticky like `/tmp`, whose entries come and
+      // go (left writable, and named), or has too many entries to deny (#398).
       const tmpRoot = SCRUB_WRITE_ROOTS.find((r) => root.startsWith(`${realpathSync(r)}/`));
+      expect(n.kept).toEqual([]);
       if (tmpRoot) {
+        const at = realpathSync(tmpRoot);
         expect(deny).not.toContain(tmpRoot);
-        // HOME is there too, and named first: bubblewrap makes mount points in HOME (#398).
-        expect(n.kept).toEqual([{ root: tmpRoot, holds: 'HOME' }]);
+        if (n.sticky?.includes(at) || n.crowded?.includes(at)) expect(n.entered).toBeUndefined();
+        else expect(n.entered).toEqual([{ root: tmpRoot, holds: 'HOME' }]);
+        if (at === '/tmp') expect(n.sticky).toEqual(['/tmp']);
       }
       for (const r of ['/var', '/opt', '/run']) {
         if (r !== tmpRoot && readdirSync('/').includes(r.slice(1))) expect(deny).toContain(r);
       }
-      // The test's HOME is not under /home: all of /home is denied (#398).
-      if (existsSync(HOME_ROOT)) expect(deny).toContain(realpathSync(HOME_ROOT));
-      // Never a root that does not exist: it would become a mount point on the host.
-      for (const d of deny) expect(() => readdirSync(d)).not.toThrow(/ENOENT/);
+      // All of /home is denied, unless the test's dir is under it (#398).
+      if (existsSync(HOME_ROOT)) {
+        const home = realpathSync(HOME_ROOT);
+        if (root.startsWith(`${home}/`)) expect(deny).not.toContain(home);
+        else expect(deny).toContain(home);
+      }
+      // Never a root that does not exist: it would become a mount point on the host. (The
+      // entries of a root denied one by one come and go as other tests run.)
+      for (const d of deny.filter((p) => dirname(p) === '/')) {
+        expect(() => readdirSync(d)).not.toThrow(/ENOENT/);
+      }
     },
   );
 
@@ -226,18 +261,31 @@ describe('narrowedSandbox', () => {
     },
   );
 
-  it.runIf(linux)("keeps the root that holds the sandbox's temp dir or the repo's .git", () => {
-    const n = narrowedSandbox({ cwd: home, home, claudeTmp: '/var/tmp', path: '' });
-    expect(n?.kept).toContainEqual({ root: '/var', holds: "the sandbox's temp dir" });
-    expect(n?.settings.sandbox.filesystem.denyWrite).not.toContain('/var');
-  });
+  it.runIf(linux && existsSync('/var/tmp'))(
+    "denies the root that holds the sandbox's temp dir entry by entry (#398)",
+    () => {
+      const n = narrowedSandbox({ cwd: home, home, claudeTmp: '/var/tmp', path: '' });
+      const deny = n?.settings.sandbox.filesystem.denyWrite ?? [];
+      expect(n?.kept).not.toContainEqual(expect.objectContaining({ root: '/var' }));
+      expect(n?.entered).toContainEqual({ root: '/var', holds: "the sandbox's temp dir" });
+      expect(deny).not.toContain('/var');
+      expect(deny).not.toContain('/var/tmp');
+      // Its other entries are denied, by their real paths (`/var/run` is often a link: left out).
+      for (const name of readdirSync('/var')) {
+        if (name !== 'tmp' && realpathSync(join('/var', name)) === join('/var', name)) {
+          expect(deny).toContain(join('/var', name));
+        }
+      }
+    },
+  );
 
-  it.runIf(linux)("keeps the root that holds a repo's common git dir, wherever it is", () => {
+  it.runIf(linux)("denies a root that holds a repo's common git dir entry by entry (#398)", () => {
     // A bare repo with a linked worktree, under a root standing in for /var or /opt.
     const v = join(root, 'v');
     const common = join(v, 'repo.git');
     const gitdir = join(common, 'worktrees', 'wt');
     mkdirSync(gitdir, { recursive: true });
+    mkdirSync(join(v, 'other'));
     writeFileSync(join(gitdir, 'commondir'), '../..\n');
     writeFileSync(join(cwd, '.git'), `gitdir: ${gitdir}\n`);
     expect(gitDirs(cwd)).toEqual([gitdir, common]);
@@ -249,8 +297,67 @@ describe('narrowedSandbox', () => {
       roots: [v],
       homeRoot: join(root, 'no-home'),
     });
-    expect(n?.kept).toEqual([{ root: v, holds: "the repo's git dir" }]);
+    expect(n?.kept).toEqual([]);
+    expect(n?.entered).toEqual([{ root: v, holds: "the repo's git dir" }]);
+    // The common dir is a path the session writes: all of it stays writable.
+    expect(n?.settings.sandbox.filesystem.denyWrite).toEqual([join(v, 'other')]);
+  });
+
+  it.runIf(linux)('keeps a root that is HOME, or lies in it, whole (#398)', () => {
+    // HOME=/root: a deny of any entry in /root would make part of HOME read-only.
+    const n = narrowedSandbox({
+      cwd,
+      home,
+      claudeTmp: join(home, '.c'),
+      path: '',
+      roots: [home],
+      homeRoot: join(root, 'no-home'),
+    });
+    expect(n?.kept).toEqual([{ root: home, holds: 'HOME' }]);
+    expect(n?.entered).toBeUndefined();
     expect(n?.settings.sandbox.filesystem.denyWrite).toEqual([]);
+    // HOME=/home (or above it): /home is kept whole too, and named.
+    const hm = join(root, 'hm');
+    dirs(join(hm, 'other'));
+    const atHome = narrowedSandbox({
+      cwd,
+      home: hm,
+      claudeTmp: join(hm, '.c'),
+      path: '',
+      roots: [],
+      homeRoot: hm,
+    });
+    expect(atHome?.kept).toEqual([{ root: hm, holds: 'HOME' }]);
+    expect(atHome?.settings.sandbox.filesystem.denyWrite).toEqual([]);
+  });
+
+  it.runIf(linux)('leaves a dir with too many entries to deny writable, and says so (#398)', () => {
+    const hm = join(root, 'hm');
+    const me = join(hm, 'me');
+    dirs(me);
+    for (let i = 0; i <= ENTRY_DENY_MAX; i++) writeFileSync(join(hm, `f${i}`), '');
+    const n = narrowedSandbox({
+      cwd: me,
+      home: me,
+      claudeTmp: join(me, '.c'),
+      path: '',
+      roots: [],
+      homeRoot: hm,
+    });
+    expect(n?.crowded).toEqual([hm]);
+    expect(n?.settings.sandbox.filesystem.denyWrite).toEqual([]);
+    // One fewer fits.
+    rmSync(join(hm, 'f0'));
+    const fits = narrowedSandbox({
+      cwd: me,
+      home: me,
+      claudeTmp: join(me, '.c'),
+      path: '',
+      roots: [],
+      homeRoot: hm,
+    });
+    expect(fits?.crowded).toBeUndefined();
+    expect(fits?.settings.sandbox.filesystem.denyWrite).toHaveLength(ENTRY_DENY_MAX);
   });
 
   it('finds a separate git dir, and one behind a link; none for a plain .git dir', () => {
@@ -290,7 +397,67 @@ describe.runIf(linux)('homeDenies (#398)', () => {
         join(hm, 'shared', 'y'),
       ],
       unlisted: [],
+      crowded: [],
+      sticky: [],
     });
+  });
+
+  it('leaves a socket and a fifo alone: they hold no content', async () => {
+    const me = join(hm, 'me');
+    dirs(me);
+    execFileSync('mkfifo', [join(hm, 'fifo')]);
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(join(hm, 'sock'), resolve));
+    try {
+      expect(homeDenies({ root: hm, keep: [me] })).toEqual({
+        deny: [],
+        unlisted: [],
+        crowded: [],
+        sticky: [],
+      });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('leaves a sticky world-writable dir (/tmp) alone: anyone makes and removes entries there', () => {
+    const me = join(hm, 'shared', 'me');
+    dirs(me, join(hm, 'shared', 'x'), join(hm, 'other'));
+    chmodSync(join(hm, 'shared'), 0o1777);
+    expect(homeDenies({ root: hm, keep: [me] })).toEqual({
+      deny: [join(hm, 'other')],
+      unlisted: [],
+      crowded: [],
+      sticky: [join(hm, 'shared')],
+    });
+    // Sticky alone, or world-writable alone, is not enough.
+    chmodSync(join(hm, 'shared'), 0o1755);
+    expect(homeDenies({ root: hm, keep: [me] }).sticky).toEqual([]);
+  });
+
+  it("returns a dir it can't list, denying nothing in it", () => {
+    const me = join(hm, 'shared', 'me');
+    dirs(me, join(hm, 'shared', 'x'), join(hm, 'other'));
+    unreadable.add(join(hm, 'shared'));
+    expect(homeDenies({ root: hm, keep: [me] })).toEqual({
+      deny: [join(hm, 'other')],
+      unlisted: [join(hm, 'shared')],
+      crowded: [],
+      sticky: [],
+    });
+  });
+
+  it('leaves a dir writable whose entries would pass the most it may deny', () => {
+    const wt = join(hm, 'shared', 'repo');
+    dirs(wt, join(hm, 'x'), join(hm, 'shared', 'a'), join(hm, 'shared', 'b'));
+    // /home's one entry fits; the two in shared would pass 2: shared stays writable.
+    expect(homeDenies({ root: hm, keep: [wt], max: 2 })).toEqual({
+      deny: [join(hm, 'x')],
+      unlisted: [],
+      crowded: [join(hm, 'shared')],
+      sticky: [],
+    });
+    expect(homeDenies({ root: hm, keep: [wt], max: 3 }).crowded).toEqual([]);
   });
 
   it('denies the root itself when it holds no kept path, and nothing when one holds it', () => {
@@ -397,11 +564,12 @@ describe.runIf(linux)('sessionSandbox', () => {
     }
   });
 
-  it('keeps a scrub root other than /home that holds HOME, and makes the dir in HOME (#398)', () => {
-    // The test's temp dir stands in for /var, /root or /tmp, where HOME is. A deny of it would
-    // make HOME read-only, where bubblewrap makes its mount points: every command would fail.
-    const tmp = join(root, 'tmp');
-    mkdirSync(tmp);
+  it("denies HOME's scrub root entry by entry, and makes the dir in HOME (#398)", () => {
+    // The test's dir stands in for /var or /tmp, where HOME is, and a dir of its own for the temp
+    // root. A deny of HOME's root would make HOME read-only, where bubblewrap makes its mount
+    // points: every command would fail.
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'n-t-')));
+    mkdirSync(join(root, 'x'));
     const s = sessionSandbox({
       bash: true,
       cwd,
@@ -415,12 +583,53 @@ describe.runIf(linux)('sessionSandbox', () => {
       expect(s.sandboxTmpDir).toMatch(new RegExp(`^${home}/\\.tacet-c-\\w{6}$`));
       expect(s.env).toEqual({ TMPDIR: s.tmpDir, CLAUDE_CODE_TMPDIR: s.sandboxTmpDir });
       expect(s.warnings).toEqual([
-        `this session's sandboxed commands can still write anywhere in ${root}: it holds HOME, which a write deny would make read-only (#393)`,
+        `this session's sandboxed commands can still make new entries in ${root}, and in the dirs there on the way to HOME, and may rename those dirs: it holds HOME, so only its other entries are denied (#398)`,
       ]);
-      // The temp root holds no path the session's commands write: denied.
-      expect(s.settings?.sandbox.filesystem.denyWrite).toEqual([tmp]);
+      // HOME's root, but for HOME and the checkout; the temp root, which holds no path the
+      // session's commands write, whole.
+      expect(s.settings?.sandbox.filesystem.denyWrite).toEqual([join(root, 'x'), tmp]);
     } finally {
       for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('warns of a root kept whole and of dirs left writable in one entered (#398)', () => {
+    const hm = join(root, 'hm');
+    const me = join(hm, 'me');
+    dirs(me, join(hm, 'locked', 'wt'), join(hm, 'crowd', 'wt'), join(hm, 'tmp', 'wt'));
+    chmodSync(join(hm, 'tmp'), 0o1777);
+    for (let i = 0; i <= ENTRY_DENY_MAX; i++) writeFileSync(join(hm, 'crowd', `f${i}`), '');
+    unreadable.add(join(hm, 'locked'));
+    const at = (wt: string) =>
+      sessionSandbox({ bash: true, cwd: wt, home: me, env: {}, root, roots: [], homeRoot: hm });
+    const runs = [
+      at(join(hm, 'locked', 'wt')),
+      at(join(hm, 'crowd', 'wt')),
+      at(join(hm, 'tmp', 'wt')),
+    ];
+    // HOME=/home: /home is kept whole.
+    runs.push(
+      sessionSandbox({ bash: true, cwd, home: hm, env: {}, root, roots: [], homeRoot: hm }),
+    );
+    try {
+      expect(runs.map((s) => s.warnings)).toEqual([
+        [
+          `this session's sandboxed commands can still write in ${join(hm, 'locked')}: it can't be listed, so its entries can't be denied one by one (#398)`,
+        ],
+        [
+          `this session's sandboxed commands can still write anywhere in ${join(hm, 'crowd')}: it has too many entries to deny one by one within Claude Code's limit on sandbox mounts (#398)`,
+        ],
+        [
+          `this session's sandboxed commands can still write anywhere in ${join(hm, 'tmp')}: anyone may make and remove entries there, so they are not denied one by one (a command would fail as one goes, #398)`,
+        ],
+        [
+          `this session's sandboxed commands can still write anywhere in ${hm}: it holds HOME, which a write deny would make read-only (#393)`,
+        ],
+      ]);
+    } finally {
+      for (const s of runs)
+        for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
     }
   });
 
