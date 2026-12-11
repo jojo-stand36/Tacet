@@ -677,30 +677,32 @@ describe.runIf(linux)('sessionSandbox', () => {
   });
 
   it('warns of a root kept whole and of dirs left writable in one entered (#398)', () => {
-    const hm = join(root, 'hm');
-    const me = join(hm, 'me');
-    dirs(me, join(hm, 'locked', 'wt'), join(hm, 'crowd', 'wt'), join(hm, 'tmp', 'wt'));
+    // The test's dir stands in for /home, and its HOME for the user's; the temp root is a dir of
+    // its own. HOME stays the short one every test uses, so that a private dir fits Claude's
+    // budget there for any uid (`claude-<uid>` is longer for a non-root user).
+    const hm = root;
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'n-t-')));
+    dirs(join(hm, 'locked', 'wt'), join(hm, 'crowd', 'wt'), join(hm, 'tmp', 'wt'));
     chmodSync(join(hm, 'tmp'), 0o1777);
     for (let i = 0; i <= ENTRY_DENY_MAX; i++) writeFileSync(join(hm, 'crowd', `f${i}`), '');
     unreadable.add(join(hm, 'locked'));
-    const at = (wt: string) =>
-      sessionSandbox({ bash: true, cwd: wt, home: me, env: {}, root, roots: [], homeRoot: hm });
+    const at = (wt: string, h = home) =>
+      sessionSandbox({ bash: true, cwd: wt, home: h, env: {}, root: tmp, roots: [], homeRoot: hm });
     const runs = [
       at(join(hm, 'locked', 'wt')),
       at(join(hm, 'crowd', 'wt')),
       at(join(hm, 'tmp', 'wt')),
     ];
     // HOME=/home: /home is kept whole.
-    runs.push(
-      sessionSandbox({ bash: true, cwd, home: hm, env: {}, root, roots: [], homeRoot: hm }),
-    );
+    runs.push(at(cwd, hm));
     try {
       expect(runs.map((s) => s.warnings)).toEqual([
         [
           `this session's sandboxed commands can still write in ${join(hm, 'locked')}: it can't be listed, so its entries can't be denied one by one (#398)`,
         ],
         [
-          `this session's sandboxed commands can still write anywhere in ${join(hm, 'crowd')}: denying its entries one by one would take ${ENTRY_DENY_MAX + 1} write denies, and only ${ENTRY_DENY_MAX - 2} of the ${ENTRY_DENY_MAX} a session may add (ENTRY_DENY_MAX, within Claude Code's limit on sandbox mounts) were left; with fewer entries there it would be closed (#398)`,
+          // The other entries of /home but HOME and the one entered: `wt`, `locked` and `tmp`.
+          `this session's sandboxed commands can still write anywhere in ${join(hm, 'crowd')}: denying its entries one by one would take ${ENTRY_DENY_MAX + 1} write denies, and only ${ENTRY_DENY_MAX - 3} of the ${ENTRY_DENY_MAX} a session may add (ENTRY_DENY_MAX, within Claude Code's limit on sandbox mounts) were left; with fewer entries there it would be closed (#398)`,
         ],
         [
           `this session's sandboxed commands can still write anywhere in ${join(hm, 'tmp')}: anyone may make and remove entries there, so they are not denied one by one (a command would fail as one goes); to have it closed, move the checkout and the temp dir (and HOME, if it is there) out of ${join(hm, 'tmp')} (#398)`,
@@ -709,9 +711,12 @@ describe.runIf(linux)('sessionSandbox', () => {
           `this session's sandboxed commands can still write anywhere in ${hm}: it holds HOME, which a write deny would make read-only (#393)`,
         ],
       ]);
+      // Each made its private dir in HOME.
+      for (const s of runs) expect(s.sandboxTmpDir).toBeDefined();
     } finally {
       for (const s of runs)
         for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 
