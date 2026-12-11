@@ -45,6 +45,7 @@ import {
   SANDBOX_ENV,
   SANDBOX_MOUNT_POINTS,
 } from './placeholders.js';
+import { openCheckBlocker, unreadableProcesses } from './testing/open-check-host.js';
 
 describe('sandbox placeholders (#263)', () => {
   let cwd: string;
@@ -852,6 +853,24 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
   const none = () => liveMountCheck(() => [''], 'linux');
   /** No process has it open. */
   const free = () => false;
+  /**
+   * Removes `lock` with the live open-file check (`remove`, returning what it removed), and
+   * expects it removed, unless this host's check counts every such lock as open
+   * (`openCheckBlocker`: off Linux, or an unreadable process of this user's it can't explain):
+   * then expects it kept, says why on stderr, and returns true.
+   */
+  const keptHere = (lock: string, remove: () => string[]): boolean => {
+    const blocked = openCheckBlocker();
+    const removed = remove();
+    if (blocked === undefined) {
+      expect(removed).toContain(lock);
+      return false;
+    }
+    if (process.platform === 'linux') console.error(`#395 the lock stays on this host: ${blocked}`);
+    expect(removed).not.toContain(lock);
+    expect(existsSync(lock)).toBe(true);
+    return true;
+  };
   /** What bubblewrap leaves when Claude Code dies mid-command: an empty 0444 file. */
   const leaveLock = (gitDir: string, content = '', mode = 0o444) => {
     const lock = join(gitDir, 'config.lock');
@@ -882,7 +901,7 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
     const config = () =>
       execFileSync('git', ['-C', repo, 'config', 'tacet.test', '1'], { env, stdio: 'pipe' });
     expect(config).toThrow();
-    expect(removeSandboxResidue(r, none()).removed).toContain(lock);
+    if (keptHere(lock, () => removeSandboxResidue(r, none()).removed)) return;
     expect(existsSync(lock)).toBe(false);
     expect(config).not.toThrow();
   });
@@ -891,7 +910,7 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
     const { repo } = gitRepo(root);
     const r = residueSnapshot(repo, home, 'linux');
     const lock = leaveLock(join(repo, '.git'));
-    expect(removeSandboxResidue(r, none()).removed).toContain(lock);
+    if (keptHere(lock, () => removeSandboxResidue(r, none()).removed)) return;
     expect(existsSync(lock)).toBe(false);
   });
 
@@ -1004,6 +1023,24 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
   describe('the open-file check, over every live process', () => {
     const fail = (code: string) => Object.assign(new Error(code), { code });
     const ME = 1000;
+    /** A `/proc/<pid>/status` text: its ids (all four the same unless given) and capability sets. */
+    const status = (o: {
+      uid?: number | number[];
+      gid?: number | number[];
+      prm?: string;
+      eff?: string;
+    }) => {
+      const four = (v: number | number[] | undefined, d: number) =>
+        (Array.isArray(v) ? v : [v ?? d, v ?? d, v ?? d, v ?? d]).join('\t');
+      return [
+        'Name:\tx',
+        `Uid:\t${four(o.uid, ME)}`,
+        `Gid:\t${four(o.gid, ME)}`,
+        `CapPrm:\t${o.prm ?? '0000000000000000'}`,
+        `CapEff:\t${o.eff ?? '0000000000000000'}`,
+        '',
+      ].join('\n');
+    };
     const LOCK = { dev: 7, ino: 42, path: '/r/.git/config.lock' };
     const OTHER = { dev: 7, ino: 43 };
     type Fd = { dev: number; ino: number; link?: string | Error; stat?: Error };
@@ -1114,12 +1151,12 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
         ...denied,
         ...thread('1', 'S'),
         ...thread('2', 'S'),
-        '/p/self/status': 'Name:\tnode\nCapPrm:\t000001ffffffffff\nCapEff:\t000001fffeffffff\n',
-        '/p/1/status': `Name:\tinit\nCapPrm:\t${theirs}\n`,
+        '/p/self/status': status({ uid: 0, prm: '000001ffffffffff', eff: '000001fffef7ffff' }),
+        '/p/1/status': status({ uid: 0, prm: theirs }),
       });
       const owned = { '/p/1': 0 };
       expect(check(capped('000001ffffffffff'), owned, 0)).toBe(false);
-      expect(check(capped('000001fffeffffff'), owned, 0)).toBe(true);
+      expect(check(capped('000001fffef7ffff'), owned, 0)).toBe(true);
       expect(check(capped('0000000000000000'), owned, 0)).toBe(true);
       expect(
         check({ ...capped('000001ffffffffff'), '/p/self/status': fail('EACCES') }, owned, 0),
@@ -1127,8 +1164,6 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       expect(
         check({ ...capped('000001ffffffffff'), '/p/1/status': fail('EACCES') }, owned, 0),
       ).toBe(true);
-      // Not for a user who is not root: such a process of theirs counts as holding it.
-      expect(check(capped('000001ffffffffff'))).toBe(true);
       // Threads that can't be listed: kept for this user's, left out for another's.
       expect(check({ '/p': ['1'], '/p/1/fd': fail('EACCES'), '/p/1/task': fail('EACCES') })).toBe(
         true,
@@ -1146,6 +1181,56 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
           '/p/1/fd': ['3'],
           '/p/1/fd/3': fail('EACCES'),
           '/p/1/task': fail('EACCES'),
+        }),
+      ).toBe(true);
+    });
+
+    it("leaves out one of this user's the kernel hides for its ids or capabilities (GitHub's runner)", () => {
+      // GitHub's Ubuntu runner, as its non-root `runner`: a process of the same user whose `fd`
+      // lists but whose links can't be read (`EACCES`), for no reason but its credentials.
+      const hidden = (theirs: string, mine = status({})) =>
+        check({
+          '/p': ['1', '2'],
+          '/p/self/status': mine,
+          '/p/1/fd': ['0', '3'],
+          '/p/1/fd/0': { ...OTHER, link: fail('EACCES') },
+          '/p/1/fd/3': { ...OTHER, link: fail('EACCES') },
+          '/p/1/task': ['1'],
+          '/p/1/task/1/fd': ['0', '3'],
+          '/p/1/task/1/fd/0': { ...OTHER, link: fail('EACCES') },
+          '/p/1/task/1/fd/3': { ...OTHER, link: fail('EACCES') },
+          '/p/1/task/1/stat': '1 (a) S 1',
+          '/p/1/status': theirs,
+          '/p/2/fd': ['5'],
+          '/p/2/fd/5': OTHER,
+        });
+      // Another group (real, effective or saved), another real or saved uid: hidden, left out.
+      expect(hidden(status({ gid: 118 }))).toBe(false);
+      expect(hidden(status({ gid: [ME, ME, 118, ME] }))).toBe(false);
+      expect(hidden(status({ uid: [0, ME, ME, ME] }))).toBe(false);
+      expect(hidden(status({ uid: [ME, ME, 0, ME] }))).toBe(false);
+      // Permitted capabilities beyond this process's effective ones (file or ambient ones).
+      expect(hidden(status({ prm: '0000000000002000' }))).toBe(false);
+      // Its file-system ids alone differ: the kernel does not compare those, so it counts.
+      expect(hidden(status({ gid: [ME, ME, ME, 118] }))).toBe(true);
+      // The same ids and no capability more: unreadable for no reason the check can see, kept.
+      expect(hidden(status({}))).toBe(true);
+      expect(hidden(status({ prm: '0000000000002000' }), status({ eff: '0000000000002000' }))).toBe(
+        true,
+      );
+      // With `CAP_SYS_PTRACE` this process may read any: one it still can't read counts.
+      expect(hidden(status({ gid: 118 }), status({ eff: '0000000000080000' }))).toBe(true);
+      // Either `status` unread or garbled: it counts.
+      expect(hidden(status({ gid: 118 }), 'Name:\tnode\n')).toBe(true);
+      expect(hidden('Name:\tx\nUid:\t1000\n')).toBe(true);
+      // And it still counts when it has the lock open in a table that reads.
+      expect(
+        check({
+          '/p': ['1'],
+          '/p/self/status': status({}),
+          '/p/1/fd': ['3'],
+          '/p/1/fd/3': LOCK,
+          '/p/1/status': status({ gid: 118 }),
         }),
       ).toBe(true);
     });
@@ -1273,6 +1358,16 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
         },
       };
       expect(liveOpenCheck('/proc', self)(id)).toBe(false);
+      // What the check finds on this host that it can't read, and how it takes each: a record
+      // in the test log of what a host such as GitHub's runner has (#395).
+      const unread = unreadableProcesses();
+      if (unread.length > 0) {
+        console.log(
+          `#395 unreadable processes of this user's: ${unread
+            .map((p) => `${p.pid} ${p.name} [${p.ids}] ${p.hidden ? 'left out' : 'counts'}`)
+            .join('; ')}`,
+        );
+      }
       const fd = openSync(file, 'r');
       try {
         expect(liveOpenCheck('/proc', self)(id)).toBe(true);
@@ -1390,7 +1485,7 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       ),
     ).toBe('held');
     // The retry of what was held, once the command has ended.
-    const later = removeSandboxResidue(r, none(), new Set(first.skipped));
+    const later = removeSandboxResidue(r, none(), new Set(first.skipped), free);
     expect(later).toEqual({ removed: [lock], skipped: [] });
     expect(existsSync(lock)).toBe(false);
   });

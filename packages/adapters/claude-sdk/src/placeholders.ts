@@ -328,12 +328,12 @@ export function removeSandboxResidue(
  * it; but git holds it open from creating it until it closes it just before the rename (seen with
  * git 2.43). What is left: a lock its holder has closed but not yet renamed or removed, one a tool
  * creates and opens only later (not git's way), one held by another user's process (root's, for
- * a user who is not root), whose open files this user can't read, one held, when this user is
- * root, by a process with permitted capabilities this process lacks in its effective set (whose
- * open files the kernel hides from it likewise), and one a process has open only under another
- * name (a hard link; the check `stat`s only fds whose link names a `config.lock`). Each such lock
- * is also 0444 and empty only under a `umask` with every write bit set or on a file system that
- * forces modes. The other way, an fd of the user's whose link or file can't be read (`ESTALE`,
+ * a user who is not root), whose open files this user can't read, one held by a process of this
+ * user's that the kernel hides from this process likewise (other real, saved or group ids, or
+ * permitted capabilities beyond this process's effective ones: `hiddenByCreds`; it still creates
+ * files as this user), and one a process has open only under another name (a hard link; the
+ * check `stat`s only fds whose link names a `config.lock`). Each such lock is also 0444 and empty
+ * only under a `umask` with every write bit set or on a file system that forces modes. The other way, an fd of the user's whose link or file can't be read (`ESTALE`,
  * `EIO`) keeps the lock for as long as it stays open.
  * Renamed aside and checked again there (the same file, still a lock by this rule) before it is
  * unlinked (`removeEmptyFile`). A crash between the two leaves an empty `.tacet-rm-<hex>` in
@@ -613,6 +613,73 @@ const NODE_FD: FdReader = {
 };
 
 /**
+ * A process's credentials as its `/proc/<pid>/status` gives them (#395): the real, effective,
+ * saved and file-system uids and gids, and the permitted and effective capability sets. The kernel
+ * lets any process read any other's `status` (short of `hidepid`), its open files or not.
+ */
+export interface ProcCreds {
+  uid: readonly [string, string, string, string];
+  gid: readonly [string, string, string, string];
+  capPrm: bigint;
+  capEff: bigint;
+}
+
+/** A process's `ProcCreds`, from `<dir>/status`; undefined if it can't be read or parsed. */
+export function procCreds(fs: Pick<ProcReader, 'read'>, dir: string): ProcCreds | undefined {
+  let text: string;
+  try {
+    text = fs.read(join(dir, 'status'));
+  } catch {
+    return undefined;
+  }
+  const field = (key: string) => new RegExp(`^${key}:[ \t]*(.*)$`, 'm').exec(text)?.[1]?.trim();
+  const ids = (key: string) => {
+    const v = field(key)?.split(/\s+/);
+    return v?.length === 4 && v.every((n) => /^\d+$/.test(n))
+      ? (v as unknown as readonly [string, string, string, string])
+      : undefined;
+  };
+  const caps = (key: string) => {
+    const v = field(key);
+    return v !== undefined && /^[0-9a-f]+$/.test(v) ? BigInt(`0x${v}`) : undefined;
+  };
+  const uid = ids('Uid');
+  const gid = ids('Gid');
+  const capPrm = caps('CapPrm');
+  const capEff = caps('CapEff');
+  if (!uid || !gid || capPrm === undefined || capEff === undefined) return undefined;
+  return { uid, gid, capPrm, capEff };
+}
+
+/** `CAP_SYS_PTRACE` (`linux/capability.h`: 19) as a bit of a `status` capability set. */
+const CAP_SYS_PTRACE = 1n << 19n;
+
+/**
+ * Whether the kernel hides a process's open files from this process (`mine`) for a reason the
+ * other's `status` (`theirs`) shows, the way it hides another user's (#395). The kernel follows
+ * a process's `fd` links only for a caller that may ptrace-read it (`ptrace_may_access` with
+ * `PTRACE_MODE_READ_FSCREDS`): one whose file-system uid and gid equal the process's real,
+ * effective and saved uids and gids, and whose effective capabilities hold the process's permitted
+ * set (same user namespace); a caller with `CAP_SYS_PTRACE` in its effective set may read any. So
+ * when this process lacks `CAP_SYS_PTRACE`, a process of this user's whose real or saved uid, or
+ * whose real, effective or saved gid, is not this process's (a shell started with `sg` or
+ * `newgrp`, or a service with a group of its own), or whose permitted capabilities go beyond this
+ * process's effective ones (file or ambient capabilities; for root, a container's init with one
+ * capability more than the session, the case seen), is hidden by design, and nothing it holds can
+ * be told. False when either `status` can't be read, or when this process has `CAP_SYS_PTRACE`:
+ * a process this process still can't read is then not explained (an LSM, say) and is kept.
+ */
+export function hiddenByCreds(mine: ProcCreds | undefined, theirs: ProcCreds | undefined): boolean {
+  if (mine === undefined || theirs === undefined) return false;
+  if ((mine.capEff & CAP_SYS_PTRACE) !== 0n) return false;
+  const fsuid = mine.uid[3];
+  const fsgid = mine.gid[3];
+  if (theirs.uid.slice(0, 3).some((u) => u !== fsuid)) return true;
+  if (theirs.gid.slice(0, 3).some((g) => g !== fsgid)) return true;
+  return (theirs.capPrm & ~mine.capEff) !== 0n;
+}
+
+/**
  * An `OpenCheck` over the live processes' open files (#395): each question walks every
  * `/proc/<pid>/fd/*`, reads each link's text (`readlink`, which the kernel answers from its own
  * record of the path and never asks the file's file system), and only for an fd whose text is the
@@ -631,14 +698,16 @@ const NODE_FD: FdReader = {
  * `CLONE_FILES`) are rare, and only that first table is read. One that has vanished, or whose
  * threads are all zombies, is left out, and so, as for `liveMountinfo`, is one that can't be read
  * and that another user owns (`hidepid`, or a process that is not dumpable, whose `/proc` entry
- * the kernel gives to root). When this process is root (`uid` 0, the case seen: a container's
- * init with a capability more than the session), one that has permitted capabilities this
- * process lacks in its effective set (`CapPrm` in its `status` against this process's `CapEff`:
- * the kernel shows a process's open files to a process of the same user only when its permitted
- * set lies within the caller's effective set, or the caller has `CAP_SYS_PTRACE`) is left out
- * too, as if another user's. A process of this user's (`uid`; anyone's, when that can't be told)
- * that still exists but can't be read counts as holding it, as does a `proc` that can't be listed.
- * Off Linux, where there is no such `/proc`, everything counts as open.
+ * the kernel gives to root). So is one of this user's that the kernel hides from this process
+ * for a reason its `status` shows (`hiddenByCreds`: a real or saved uid, or a real, effective or
+ * saved gid, not this process's, or permitted capabilities beyond this process's effective ones,
+ * while this process lacks `CAP_SYS_PTRACE`): without this, nothing was ever removed on GitHub's
+ * Ubuntu runner, as its non-root `runner` (#395, CI). Such a process still creates files as this
+ * user, so a git it runs (from an `sg` shell, say) could hold the lock: that is left to chance,
+ * as for another user's. Any other process of this user's (`uid`; anyone's, when that can't be
+ * told) that still exists but can't be read counts as holding it (an LSM's denial, say), as does
+ * a `proc` that can't be listed. Off Linux, where there is no such `/proc`, everything counts as
+ * open.
  */
 export function liveOpenCheck(
   proc = '/proc',
@@ -647,29 +716,15 @@ export function liveOpenCheck(
   platform: NodeJS.Platform = process.platform,
 ): OpenCheck {
   if (platform !== 'linux') return () => true;
-  /** A capability set (`CapPrm`, `CapEff`) from a process's `status`; undefined if unread. */
-  const caps = (dir: string, set: 'CapPrm' | 'CapEff'): bigint | undefined => {
-    try {
-      const m = new RegExp(`^${set}:\\s*([0-9a-f]+)$`, 'm').exec(fs.read(join(dir, 'status')));
-      return m?.[1] === undefined ? undefined : BigInt(`0x${m[1]}`);
-    } catch {
-      return undefined;
-    }
-  };
   return (file) => {
-    const mine = uid === 0 ? caps(join(proc, 'self'), 'CapEff') : undefined;
+    const mine = procCreds(fs, join(proc, 'self'));
     const name = `/${basename(file.path)}`;
     /**
-     * Whether a process that can't be read may be left out: another user's, or, for root, one
-     * whose permitted capabilities this process lacks in its effective set, whose open files the
-     * kernel then hides as it does another user's.
+     * Whether a process that can't be read may be left out: another user's, or one the kernel
+     * hides from this process for a reason its `status` shows (`hiddenByCreds`).
      */
-    const ignorable = (at: string): boolean => {
-      if (othersProcess(fs, at, uid)) return true;
-      if (mine === undefined) return false;
-      const theirs = caps(at, 'CapPrm');
-      return theirs !== undefined && (theirs & ~mine) !== 0n;
-    };
+    const ignorable = (at: string): boolean =>
+      othersProcess(fs, at, uid) || hiddenByCreds(mine, procCreds(fs, at));
     /** One fd table: holds the file, does not, lists no fd, gone, or not read. */
     const holds = (fdDir: string): 'yes' | 'no' | 'empty' | 'gone' | 'failed' => {
       let fds: string[];

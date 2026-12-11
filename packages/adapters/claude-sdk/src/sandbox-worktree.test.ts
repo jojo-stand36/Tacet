@@ -29,6 +29,7 @@ import {
 } from './placeholders.js';
 import { sweepClaudeTmpdirs } from './private-tmp.js';
 import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messages-api.js';
+import { openCheckBlocker } from './testing/open-check-host.js';
 
 const onPath = (name: string) =>
   (process.env.PATH ?? '').split(delimiter).some((d) => {
@@ -422,12 +423,19 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           // A pid that is certainly gone: a child that ran and was reaped.
           owner.host = spawnSync(process.execPath, ['-e', '']).pid as number;
           writeFileSync(record, JSON.stringify(owner));
+          // A host whose open-file check counts every such lock as open keeps it (and says why).
+          const blocked = openCheckBlocker();
           expect(sweepClaudeTmpdirs(short, home)).toBe(1);
           expect(readdirSync(short)).toEqual([]);
           // The accepted `.git` entries are filtered out below, so check the locks here: none is
           // left anywhere in the main `.git` (#395).
+          if (blocked !== undefined && kind === 'linked worktree') {
+            console.error(`#395 the lock stays on this host: ${blocked}`);
+            expect(gitLocks()).toEqual([join('repo', '.git', 'config.lock')]);
+            rmSync(lock);
+          }
           expect(gitLocks()).toEqual([]);
-          if (kind === 'linked worktree') {
+          if (kind === 'linked worktree' && blocked === undefined) {
             // The sweep removed the lock, so `git config` writes to the main repo work again.
             expect(existsSync(lock)).toBe(false);
             execFileSync('git', ['-C', repo, 'config', 'tacet.test', '1'], {
