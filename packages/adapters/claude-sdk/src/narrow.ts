@@ -1,8 +1,10 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { SandboxResidue } from './placeholders.js';
+import { gitDirs, type SandboxResidue } from './placeholders.js';
 import { makeClaudeTmpdir, releaseClaudeTmpdir } from './private-tmp.js';
+
+export { gitDirs };
 
 /**
  * Narrowing Claude Code's sandbox write roots for a session that may run Bash (#393, owner
@@ -303,40 +305,6 @@ function isSticky(dir: string): boolean {
     return (mode & 0o1000) !== 0 && (mode & 0o002) !== 0;
   } catch {
     return false;
-  }
-}
-
-/**
- * The git dirs of the checkout at `cwd` that lie outside it, by their real paths: where its `.git`
- * is a file (a linked worktree, a submodule, `--separate-git-dir`), the dir it names and that
- * dir's common dir (`commondir`: the repo's shared `.git`, wherever it is: a main checkout's, a
- * bare repo, a separate git dir); where `.git` is a link, where it points. Empty for a plain `.git`
- * dir (inside the checkout) or anything unreadable.
- *
- * `cwd` must be the checkout's root, as Tacet's sessions are (a Worker's worktree, a repo's top
- * directory): only `<cwd>/.git` is read. From a subdirectory none is found, so a git dir outside
- * that subdirectory is not a path the session writes, and the narrowing may deny it (a commit then
- * fails with "Read-only file system") or a toolchain re-open may cover it.
- */
-export function gitDirs(cwd: string): string[] {
-  const file = join(cwd, '.git');
-  try {
-    const st = lstatSync(file);
-    if (st.isSymbolicLink()) return isDir(file) ? [realpathSync(file)] : [];
-    if (!st.isFile() || st.size > 4096) return [];
-    const m = /^gitdir: (.+?)\r?\n?$/.exec(readFileSync(file, 'utf8'));
-    if (!m?.[1]) return [];
-    const gitdir = realpathSync(resolve(cwd, m[1]));
-    let common = gitdir;
-    try {
-      const named = readFileSync(join(gitdir, 'commondir'), 'utf8').trim();
-      if (named) common = realpathSync(resolve(gitdir, named));
-    } catch {
-      // None: the dir named is its own common dir.
-    }
-    return [...new Set([gitdir, common])];
-  } catch {
-    return [];
   }
 }
 

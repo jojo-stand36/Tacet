@@ -27,6 +27,7 @@ import {
   releaseSessionResidue,
   sweepClaudeTmpdirs,
 } from './private-tmp.js';
+import { openCheckBlocker } from './testing/open-check-host.js';
 
 const linux = process.platform === 'linux';
 const root0 = process.getuid?.() === 0;
@@ -353,6 +354,45 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     const other = makeClaudeTmpdir(root, 'linux').dir as string;
     expect(releaseSessionResidue([{ tmpDir: other }, { residue }], holding)).toEqual([]);
     expect(existsSync(other)).toBe(false);
+  });
+
+  it("removes the empty read-only `config.lock` in the repo's git dir at close, once released, and in the sweep (#395)", () => {
+    const cwd = join(root, 'p', 'cwd');
+    const home = join(root, 'home');
+    const gitDir = join(cwd, '.git');
+    mkdirSync(gitDir, { recursive: true });
+    mkdirSync(home);
+    const lock = join(gitDir, 'config.lock');
+    const leaveLock = () => {
+      writeFileSync(lock, '');
+      chmodSync(lock, 0o444);
+    };
+    // At close, while a command still holds it, then once it has ended.
+    const residue = residueSnapshot(cwd, home, 'linux');
+    const { dir } = makeClaudeTmpdir(root, 'linux', residue);
+    if (!dir) throw new Error('no dir');
+    leaveLock();
+    const kept = releaseSessionResidue([{ residue, tmpDir: dir }], () => (p) => p === lock);
+    expect(kept).toEqual([{ residue, tmpDir: dir, skipped: [lock] }]);
+    expect(existsSync(lock)).toBe(true);
+    expect(existsSync(dir)).toBe(true);
+    // A host whose open-file check counts every such lock as open keeps it (and says why; never
+    // in CI on Linux, where `openCheckBlocker` throws).
+    const blocked = openCheckBlocker();
+    if (blocked !== undefined) console.error(`#395 the lock stays on this host: ${blocked}`);
+    expect(releaseSessionResidue(kept, () => () => false)).toEqual([]);
+    expect(existsSync(lock)).toBe(blocked !== undefined);
+    expect(existsSync(dir)).toBe(false);
+    if (blocked !== undefined) return;
+    // In the sweep, for a session whose host died.
+    leaveLock();
+    const record = residueRecord(residue);
+    const dead = leftDir('tacet-c-lock01', { host: deadPid(), ns: ns(), residue: record });
+    expect(sweepClaudeTmpdirs(root, home, () => (p) => p === lock)).toBe(0);
+    expect(existsSync(lock)).toBe(true);
+    expect(sweepClaudeTmpdirs(root, home, () => () => false)).toBe(1);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(dead)).toBe(false);
   });
 
   it('tries again only the entries a close kept, never one made since (#391)', () => {
