@@ -567,6 +567,18 @@
       "body": "`tacet run --detach` (#201, #272) sends the background run's stdout and stderr to `~/.tacet/run/minis/<repo-hash>.log`. The file is mode 0600 and truncated for each run, but it has no size limit. It holds only the run's own progress lines: summary-grade events, one notice per escalation and the final report. Worker output goes to the adapters' pipes or PTYs, never to this log. A long run with many sub-tasks or restarts can still grow it without bound.\n\n### Tasks\n- [ ] Cap the log, for example at a few MB, keeping the newest lines: rotate to `<hash>.log.1`, or have the background run write through a capped writer instead of an inherited file descriptor.\n- [ ] Keep it mode 0600, and keep it new for each run.\n- [ ] Make sure a crash before the writer exists still reaches the log, so the parent's \"ended at once\" tail still works.\n\n### Acceptance criteria\n- A background run that writes past the cap leaves a log no larger than the cap plus one rotation, holding its latest lines.\n- `tacet run --detach` still shows the end of the log when the run ends at once.\n\n_See #201, #272 and docs/ARCHITECTURE.md §1._"
     },
     {
+      "title": "Check how far Claude's sandbox lets a Worker's commands write under the scrub, and narrow it to the checkout",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:spike",
+        "area:adapters",
+        "area:security",
+        "priority:p1",
+        "agent:claude"
+      ],
+      "body": "Found by #358. ARCHITECTURE §6 says Claude's sandbox makes the working directory and `<temp dir>/claude-<uid>` its write roots. Under `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, which API-key Claude Workers run with (#150), Claude Code 2.1.319's own sandbox config for the scrub (`nLs()` in the bundled binary) also allows writes to `/home`, `/root`, `/tmp`, `/var`, `/opt`, `/run` and `/mnt`, minus its deny list (shell profiles, `.gitconfig`, `.ssh`, `.netrc`, lockfiles, `.git/hooks` and the like). `SRT_DEBUG=1` lists them as write paths, and a sandboxed `touch` outside the cwd and the temp dir succeeded, though only as root in a container. So a sandboxed command may be able to write the user's other repos and files under their home that file modes allow.\n\n### Tasks\n- [ ] Verify live as a non-root user with bubblewrap: which paths outside the checkout and the session's temp dir a sandboxed Bash command can write, on the pinned Claude Code\n- [ ] Check against Claude Code's primary docs and binary whether a setting Tacet passes (for example `sandbox.filesystem` rules) can narrow those write roots under the scrub, and record what was verified\n- [ ] If it can, propose the setting; if not, record the residual risk in ARCHITECTURE §6 for the owner\n- [ ] Note macOS separately (unverified)\n\n### Acceptance criteria\n- The capability matrix states, verified live as a non-root user, where a sandboxed Claude command can write under the scrub\n- ARCHITECTURE §6 states the write roots correctly, and either a narrowing setting is in a follow-up issue or the residual risk is written down\n\n_See #358, #150, #53 and docs/adapters/capability-matrix.md._"
+    },
+    {
       "title": "Chore: fail CI when capability matrix dates are stale for active surfaces",
       "milestone": "M1 · Mini-conductor MVP",
       "labels": [
@@ -1107,6 +1119,18 @@
         "priority:p3"
       ],
       "body": "Follow-up from #254 (PR #264). **Depends on #264.**\n\nAt start, `MiniConductor.start()` runs `#removeCrashPlaceholders()`, which cleans up what crashed Claude sessions left in their checkouts before any session resumes there. A failure in that step only goes to the in-memory `MiniConductor.errors` list. `tacet run`, `tacet status` and `tacet logs` never print that list, so the failure is silent. #254 fixed the same gap for the reconcile, landed-sweep, idle-gc and unpin steps by recording `maintenance.problem` events.\n\n### Tasks\n- [ ] Report `#removeCrashPlaceholders` failures through `#problem(...)`. Either add a new `op` value (the `MaintenanceOp` open enum takes additions without a breaking change, ADR-003 §2) or use `reconcile`. Include the `workspaceId` when the failure concerns one checkout.\n- [ ] Test: a placeholder that cannot be removed is recorded once as `maintenance.problem` and shown by `tacet run` and `tacet status`.\n- [ ] Docs: ARCHITECTURE §2.4 (the list of recorded upkeep failures), and the `maintenance.*` ADR-003 addendum if a new `op` is added.\n\n### Acceptance criteria\n- A crash-placeholder cleanup failure at start is recorded once as a `maintenance.problem` and shown by `tacet run` (test).\n\n_See #254 and #264._"
+    },
+    {
+      "title": "Remove the empty .git Claude's sandbox leaves in a session's original cwd when Claude Code dies mid-command",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:security",
+        "priority:p2",
+        "agent:claude"
+      ],
+      "body": "Found by #358 (capability matrix row \"Sandbox temp dir and placeholders (#326)\", point 4(c), verified live on Claude Code 2.1.319). Under `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` the sandbox write-protects paths inside `<original cwd>/.git` whether or not `.git` exists, so on Linux bubblewrap mounts an empty `.git` directory in a session's original cwd while each sandboxed command runs and removes it after. When Claude Code is killed mid-command (SIGKILL of its process group), the empty `.git` stays, and later sessions with that original cwd fill it with a skeleton (`info/exclude`, `commondir`, `config.worktree`, `modules/`, `worktrees/`, `branches/`, `remotes/`, ...). That matches the `/tmp/.git` of #326. A Worker's checkout is not affected (its `.git` is a file); a session whose cwd is a plain dir is, such as the planner's and reviewer's throwaway dirs (`tacet-review-*`, `tacet-gate-*`) or any sandboxed Claude session outside a git checkout.\n\n### Tasks\n- [ ] When a sandboxed Claude session closes, remove a `.git` in its original cwd that did not exist before the session and is still empty, by the placeholder rule of #263 (never behind a symlinked parent, never one that has `HEAD`)\n- [ ] Do the same in the crash sweep for sessions without `worker.ended`, for both `claude-sdk` and `pty:claude`\n- [ ] Decide what to do with a `.git` the sandbox already filled with its skeleton (no `HEAD`), and record it\n- [ ] Update the capability matrix row and ARCHITECTURE §6\n\n### Acceptance criteria\n- A live test kills Claude Code mid-command in a plain cwd, and after the cleanup or the next start no `.git` is left there\n- A `.git` that existed before the session, or that has `HEAD`, is never removed (tested)\n\n_See #358, #326, #263 and docs/adapters/capability-matrix.md._"
     },
     {
       "title": "Remove worktrees automatically once their task's work is merged (setting)",
