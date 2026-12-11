@@ -116,8 +116,9 @@ export interface PtyAdapterOptions {
    */
   tmpRoot?: string;
   /**
-   * For tests: a fresh check of which paths a live process holds as mount points, asked for each
-   * cleanup of a session's sandbox residue (#391). Default: the live mount tables.
+   * For tests: a fresh check of which paths a live process holds as mount points, asked once for
+   * each cleanup of sandbox residue (a start's, a close's, the sweep's; #391). Default: the live
+   * mount tables.
    */
   mountCheck?: () => MountCheck;
   /** For tests: the host token path checked at start (#291). Default: Claude Code's fixed one. */
@@ -294,8 +295,19 @@ export class PtyAdapter implements AgentAdapter {
    * temp dirs: tried again at each start and close (#391).
    */
   #held: HeldResidue[] = [];
+  /** Whether `onWarning` was told that the mount tables could not be read (#391): once. */
+  #warnedMounts = false;
   /** Claude config roots (`<repo state>/claude-pty`) already swept for old sessions. */
   readonly #sweptRoots = new Set<string>();
+
+  /** Told once per adapter that the residue cleanup can't tell what is held, so it keeps it all. */
+  readonly #mountsUnknown = (): void => {
+    if (this.#warnedMounts) return;
+    this.#warnedMounts = true;
+    this.#opts.onWarning?.(
+      "can't read which files and folders running sandboxed commands hold (in /proc): the empty files and folders Claude Code's sandbox leaves, and the sessions' private temp dirs, are kept rather than removed (#391)",
+    );
+  };
 
   constructor(opts: PtyAdapterOptions = {}) {
     this.#opts = opts;
@@ -352,10 +364,10 @@ export class PtyAdapter implements AgentAdapter {
       // Once per adapter, before this session's snapshot, so what the sweep removes is not taken
       // for the user's; its records must name the HOME this adapter's sessions run with (#391).
       this.#sweptTmp = true;
-      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck);
+      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
     }
     // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
-    this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck);
+    this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck, this.#mountsUnknown);
 
     const vendorSessionId = opts.resume?.vendorSessionId ?? randomUUID();
     const handle: SessionHandle = { id: randomUUID(), vendorSessionId };
@@ -687,6 +699,7 @@ export class PtyAdapter implements AgentAdapter {
     this.#held = releaseSessionResidue(
       [...this.#held, { residue: s.placeholders, tmpDir: s.tmpDir }],
       this.#opts.mountCheck,
+      this.#mountsUnknown,
     );
     await this.#hooks.unregister(s.hookKey);
     this.#setState(s, 'done');

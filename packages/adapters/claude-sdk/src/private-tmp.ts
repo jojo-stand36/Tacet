@@ -173,34 +173,69 @@ export function makeClaudeTmpdir(
 export interface HeldResidue {
   residue?: SandboxResidue | undefined;
   tmpDir?: string | undefined;
+  /**
+   * What an earlier try kept (its `skipped`, in `removeSandboxResidue`'s form): the only entries a
+   * later try removes, so an empty entry of a listed name made since that try is never taken for
+   * the session's. Absent: the whole snapshot (the first try, at close).
+   */
+  skipped?: readonly string[] | undefined;
 }
 
 /**
  * For each session (one closing, and those an earlier close kept): remove what its sandbox left
- * (`removeSandboxResidue`) and, once nothing of it is held as a mount point, its private temp dir
- * and record (#391). The adapters call it at each close and at each start (before the new
+ * (`removeSandboxResidue`; for a kept session only the entries it kept, `skipped`) and, once
+ * nothing of it is held as a mount point and no mount point lies inside its private temp dir, that
+ * dir and its record (#391). The adapters call it at each close and at each start (before the new
  * session's snapshot): a kept session's record names this host, which still runs, so no sweep
- * removes it while the adapter lives. `mountCheck` gives a fresh check for each session, so each
- * reads the mount tables again (and only if it has something to remove). Returns the sessions
- * still held, for the next try. Never throws.
+ * removes it while the adapter lives. `mountCheck` gives one check for the whole call, which reads
+ * the mount tables once, and only if some session has something to remove or a dir to release.
+ * `onUnknown` is told when the mount tables could not be read (so everything was kept). Returns the
+ * sessions still held, for the next try. Never throws.
  */
 export function releaseSessionResidue(
   sessions: readonly HeldResidue[],
   mountCheck: () => MountCheck = () => liveMountCheck(),
+  onUnknown?: () => void,
 ): HeldResidue[] {
-  return sessions.filter((s) => {
+  let check: MountCheck | undefined;
+  const kept: HeldResidue[] = [];
+  for (const s of sessions) {
+    let skipped: readonly string[] = [];
     let held = false;
-    if (s.residue) {
-      try {
-        held = removeSandboxResidue(s.residue, mountCheck()).skipped.length > 0;
-      } catch {
-        // Kept for the next try: it only ever leaves an empty entry in place.
-        held = true;
+    try {
+      check ??= mountCheck();
+      if (s.residue && s.skipped?.length !== 0) {
+        const only = s.skipped === undefined ? undefined : new Set(s.skipped);
+        skipped = removeSandboxResidue(s.residue, check, only).skipped;
+        held = skipped.length > 0;
       }
+      if (!held && s.tmpDir) {
+        // A mount point inside it: a sandboxed command still runs there.
+        if (mountedUnder(check, s.tmpDir)) held = true;
+        else releaseClaudeTmpdir(s.tmpDir);
+      }
+    } catch {
+      // Kept for the next try, as it was: it only ever leaves an empty entry in place.
+      kept.push(s);
+      continue;
     }
-    if (!held && s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
-    return held;
-  });
+    if (held) kept.push({ residue: s.residue, tmpDir: s.tmpDir, skipped });
+  }
+  if (check?.unknown?.()) onUnknown?.();
+  return kept;
+}
+
+/** Whether a mount point lies inside `dir` (by its real path), as `check` tells. Unknown: yes. */
+function mountedUnder(check: MountCheck, dir: string): boolean {
+  if (!check.under) return false;
+  let at: string;
+  try {
+    at = realpathSync(dir);
+  } catch {
+    // Gone: nothing can be mounted in it.
+    return false;
+  }
+  return check.under(at);
 }
 
 /** Remove a private temp dir, read-only placeholders included, then its record. Never throws. */
@@ -300,15 +335,18 @@ function recordHome(residue: unknown): string | undefined {
  * pass but for its HOME keeps the dir and record, for the adapter whose sessions run with that
  * HOME (a record with no HOME and a sweeper with one, or the reverse, alike); any other residue
  * that does not pass is left alone and the dir goes. When an entry is kept because a sandboxed
- * command still holds it as a mount point, the dir and its record stay too, for a later sweep.
- * The mount tables are read afresh for each record (`mountCheck`), and only for one with something
- * to remove. A record whose dir is gone goes too. Returns how many dirs were removed; never throws.
+ * command still holds it as a mount point, or a mount point lies inside the dir, the dir and its
+ * record stay too, for a later sweep. The mount tables are read once for the whole sweep
+ * (`mountCheck`), and only if some dir is to go; `onUnknown` is told when they could not be read
+ * (so every such dir was kept). A record whose dir is gone goes too. Returns how many dirs were
+ * removed; never throws.
  */
 export function sweepClaudeTmpdirs(
   root = tmpdir(),
   home?: string,
-  /** A fresh check of which paths a live process holds as mount points; the live mount tables. */
+  /** A check of which paths a live process holds as mount points; the live mount tables. */
   mountCheck: () => MountCheck = () => liveMountCheck(),
+  onUnknown?: () => void,
 ): number {
   let names: string[];
   try {
@@ -319,6 +357,7 @@ export function sweepClaudeTmpdirs(
   const here = pidNamespace();
   const me = uid();
   let removed = 0;
+  let check: MountCheck | undefined;
   for (const name of names) {
     if (!name.startsWith(PREFIX)) continue;
     const path = join(root, name);
@@ -338,20 +377,24 @@ export function sweepClaudeTmpdirs(
       const owner = readOwner(path, me, home);
       if (!owner?.ns || !here || owner.ns !== here || running(owner.host)) continue;
       if (owner.otherHome) continue;
+      check ??= mountCheck();
       if (owner.residue) {
         try {
           // A command still running holds some: the dir and its record stay for the next sweep.
-          if (removeSandboxResidue(owner.residue, mountCheck()).skipped.length > 0) continue;
+          if (removeSandboxResidue(owner.residue, check).skipped.length > 0) continue;
         } catch {
           // Only ever leaves an empty entry in place.
         }
       }
+      // A command still running mounts inside it: kept with its record for the next sweep.
+      if (mountedUnder(check, path)) continue;
       releaseClaudeTmpdir(path);
       if (!existsSync(path)) removed++;
     } catch {
       // Left for the next sweep.
     }
   }
+  if (check?.unknown?.()) onUnknown?.();
   return removed;
 }
 

@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { liveMountCheck } from '@tacet/adapter-claude-sdk/launch';
 import { ForkRefusedError, ProfileRefusedError, type SessionHandle } from '@tacet/core';
 import { repoStateDir } from '@tacet/core/node';
 import { EventTap } from '@tacet/core/testing';
@@ -338,8 +339,47 @@ describe('PtyAdapter (fake claude)', () => {
         const d = await adapter.start({ cwd: wt });
         expect(existsSync(join(wt, '.github'))).toBe(false);
         expect(readdirSync(short)).toHaveLength(2);
+        // Before that session's snapshot: its record does not count `.github` as there before.
+        const dirD = fake().opts.env.CLAUDE_CODE_TMPDIR as string;
+        const record = JSON.parse(readFileSync(`${dirD}.owner`, 'utf8'));
+        expect(record.residue.cwd).toBe(realpathSync(wt));
+        expect(record.residue.before).not.toContain('.github');
         await adapter.close(d);
         expect(readdirSync(short)).toEqual([]);
+      } finally {
+        rmSync(short, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform === 'linux')(
+    'warns once when it cannot tell what a running command holds, and keeps it all (#391)',
+    async () => {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'bwrap'), '#!/bin/sh\n', { mode: 0o755 });
+      writeFileSync(join(bin, 'socat'), '#!/bin/sh\n', { mode: 0o755 });
+      const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+      try {
+        const wt = join(root, 'wt');
+        const warnings: string[] = [];
+        const adapter = make(
+          { PATH: bin },
+          {
+            subprocessScrub: true,
+            tmpRoot: short,
+            mountCheck: () => liveMountCheck(() => undefined, 'linux'),
+            onWarning: (m: string) => warnings.push(m),
+          },
+        );
+        for (let i = 0; i < 2; i++) {
+          const h = await adapter.start({ cwd: wt });
+          writeFileSync(join(wt, '.github'), '');
+          await adapter.close(h);
+        }
+        expect(warnings).toEqual([expect.stringMatching(/can't read which files and folders/)]);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        expect(readdirSync(short)).toHaveLength(4);
       } finally {
         rmSync(short, { recursive: true, force: true });
       }

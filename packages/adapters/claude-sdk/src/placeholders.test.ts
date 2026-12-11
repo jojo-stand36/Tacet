@@ -449,6 +449,49 @@ describe('mount points a running sandboxed command holds (#391)', () => {
     expect(liveMountCheck(() => [''], 'linux')('/w/anything')).toBe(false);
   });
 
+  it('tells whether a mount point lies inside a directory, and whether it could not tell', () => {
+    const check = liveMountCheck(() => [line(30, '/t/tacet-c-a/claude-0/.claude')], 'linux');
+    expect(check.unknown?.()).toBe(false);
+    expect(check.under?.('/t/tacet-c-a')).toBe(true);
+    expect(check.under?.('/t/tacet-c-a/')).toBe(true);
+    // Not the path itself, nor a sibling that shares its start.
+    expect(check.under?.('/t/tacet-c-a/claude-0/.claude')).toBe(false);
+    expect(check.under?.('/t/tacet-c')).toBe(false);
+    expect(check.unknown?.()).toBe(false);
+    const unknown = liveMountCheck(() => undefined, 'linux');
+    expect(unknown.under?.('/anywhere')).toBe(true);
+    expect(unknown.unknown?.()).toBe(true);
+    const off = liveMountCheck(() => undefined, 'darwin');
+    expect([off('/x'), off.under?.('/x'), off.unknown?.()]).toEqual([false, false, false]);
+  });
+
+  it('removes only the entries it is told to, and the listed directories that hold one', () => {
+    const r = residueSnapshot(cwd, home, 'linux');
+    const none = liveMountCheck(() => [''], 'linux');
+    writeFileSync(join(cwd, '.github'), '');
+    writeFileSync(join(cwd, '.bashrc'), '');
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+    writeFileSync(join(home, '.ssh'), '');
+    writeFileSync(join(root, 'p', '.mcp.json'), '');
+    const only = new Set(['.github', join('~', '.local', 'bin')]);
+    const { removed, skipped } = removeSandboxResidue(r, none, only);
+    expect(skipped).toEqual([]);
+    expect(removed.sort()).toEqual(
+      ['.github', join('~', '.local', 'bin'), join('~', '.local')].sort(),
+    );
+    for (const p of [join(cwd, '.bashrc'), join(home, '.ssh'), join(root, 'p', '.mcp.json')]) {
+      expect(existsSync(p), p).toBe(true);
+    }
+    // Nothing to remove: nothing is read.
+    let reads = 0;
+    const counting = liveMountCheck(() => {
+      reads++;
+      return [''];
+    }, 'linux');
+    expect(removeSandboxResidue(r, counting, new Set())).toEqual({ removed: [], skipped: [] });
+    expect(reads).toBe(0);
+  });
+
   it('reads the live mount tables of this machine', () => {
     if (process.platform !== 'linux') return;
     const texts = liveMountinfo() ?? [];
@@ -459,7 +502,11 @@ describe('mount points a running sandboxed command holds (#391)', () => {
   describe('every live process, read through its threads where it must be', () => {
     type Entry = string | string[] | Error | (() => string);
     const fail = (code: string) => Object.assign(new Error(code), { code });
-    /** A `/p` that holds `entries` (a list for a directory), and every `mountinfo` read. */
+    const ME = process.getuid?.() ?? 1000;
+    /**
+     * A `/p` that holds `entries` (a list for a directory), and every `mountinfo` read. A path's
+     * owner is the entry `<path>@uid` (a uid, or an error to throw), this user by default.
+     */
     const fakeProc = (entries: Record<string, Entry>): ProcReader & { reads: string[] } => {
       const reads: string[] = [];
       const get = (p: string) => {
@@ -485,6 +532,11 @@ describe('mount points a running sandboxed command holds (#391)', () => {
           const v = get(p);
           if (typeof v !== 'string') throw fail('EINVAL');
           return v;
+        },
+        owner: (p) => {
+          const e = entries[`${p}@uid`];
+          if (e instanceof Error) throw e;
+          return e === undefined ? ME : Number(e);
         },
       };
     };
@@ -537,6 +589,53 @@ describe('mount points a running sandboxed command holds (#391)', () => {
         '/p/20/task': fail('EACCES'),
       });
       expect(liveMountinfo('/p', unlisted)).toBeUndefined();
+    });
+
+    it('reads through its threads a process whose own entry says it is gone', () => {
+      // The kernel answers ENOENT for a while as a leader thread exits with others still running.
+      const fs = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        '/p/20/ns/mnt': fail('ENOENT'),
+        '/p/20/mountinfo': fail('ENOENT'),
+        '/p/20/task': ['20', '21'],
+        '/p/20/task/20/mountinfo': fail('ENOENT'),
+        '/p/20/task/21/ns/mnt': 'mnt:[2]',
+        '/p/20/task/21/mountinfo': line(2, '/w/.vscode'),
+      });
+      expect(liveMountinfo('/p', fs)?.flatMap(mountPoints)).toEqual(['/', '/w/.vscode']);
+      // Its threads can't be listed for a reason other than its being gone: unknown.
+      const unlisted = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        '/p/20/mountinfo': fail('ENOENT'),
+        '/p/20/task': fail('EACCES'),
+      });
+      expect(liveMountinfo('/p', unlisted)).toBeUndefined();
+    });
+
+    it("ignores another user's process it can't read, never one of this user's", () => {
+      const other = String(ME + 1);
+      /** Process 20, unreadable through every thread (or its threads unlisted), owned by `uid`. */
+      const hidden = (uid: Entry, listed = true): Record<string, Entry> => ({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        ...unreadable('/p/20', 'S', 'EACCES'),
+        '/p/20@uid': uid,
+        ...(listed
+          ? { '/p/20/task': ['20'], ...unreadable('/p/20/task/20', 'S', 'EACCES') }
+          : { '/p/20/task': fail('EACCES') }),
+      });
+      // hidepid=1: another user's process shows in the listing but can't be read.
+      for (const listed of [true, false]) {
+        expect(liveMountinfo('/p', fakeProc(hidden(other, listed)), ME)).toEqual([line(1, '/')]);
+        expect(liveMountinfo('/p', fakeProc(hidden(String(ME), listed)), ME)).toBeUndefined();
+      }
+      // Gone by the time its owner is asked: left out. An owner that can't be told: unknown.
+      expect(liveMountinfo('/p', fakeProc(hidden(fail('ENOENT'))), ME)).toEqual([line(1, '/')]);
+      expect(liveMountinfo('/p', fakeProc(hidden(fail('EACCES'))), ME)).toBeUndefined();
+      // So is every process that can't be read, when this process's uid can't be told.
+      expect(liveMountinfo('/p', fakeProc(hidden(other)), null)).toBeUndefined();
     });
 
     it('leaves out a process that vanished, or whose every thread is a zombie', () => {

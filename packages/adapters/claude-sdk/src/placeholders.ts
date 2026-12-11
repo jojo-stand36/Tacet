@@ -8,6 +8,7 @@ import {
   realpathSync,
   renameSync,
   rmdirSync,
+  statSync,
   unlinkSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -249,11 +250,14 @@ export interface ResidueCleanup {
  * skipped: bubblewrap holds a write-denied path there for a sandboxed command still running (the
  * session's own, left by a Claude Code that died, or a concurrent session's), and removing it would
  * let that command write the path on the host (verified live, #391). Paths are relative to the
- * cwd, `~/` for HOME, absolute for the rest.
+ * cwd, `~/` for HOME, absolute for the rest. `only`, in that same form, narrows the removal to
+ * those entries and the listed directories that hold one (an earlier try's `skipped`: a listed
+ * parent such as `~/.local` was kept only because the held entry was in it).
  */
 export function removeSandboxResidue(
   r: SandboxResidue,
   mounted: MountCheck = liveMountCheck(),
+  only?: ReadonlySet<string>,
 ): ResidueCleanup {
   const removed: string[] = [];
   const skipped: string[] = [];
@@ -263,9 +267,16 @@ export function removeSandboxResidue(
     list: readonly string[],
     as: (p: string) => string,
   ) => {
-    if (!isRealDir(dir)) return;
+    const names =
+      only === undefined
+        ? list
+        : list.filter((p) => {
+            const at = as(p);
+            return only.has(at) || [...only].some((o) => o.startsWith(`${at}/`));
+          });
+    if (names.length === 0 || !isRealDir(dir)) return;
     const kept: string[] = [];
-    removed.push(...removeSandboxPlaceholders(dir, before, list, mounted, kept).map(as));
+    removed.push(...removeSandboxPlaceholders(dir, before, names, mounted, kept).map(as));
     skipped.push(...kept.map(as));
   };
   const own = (p: string) => p;
@@ -282,8 +293,15 @@ export function removeSandboxResidue(
 /**
  * Whether `path` is a mount point now (#391): in the adapters, in the mount namespace of some live
  * process, where bubblewrap mounts each write-denied path while a sandboxed command runs.
+ * `under(dir)` says whether any mount point lies inside `dir` (a check without it holds none), and
+ * `unknown()` whether the mount tables could not be read, so that everything counts as held (a
+ * check without it never says so). Both by real path, as the mount tables name them.
  */
-export type MountCheck = (path: string) => boolean;
+export interface MountCheck {
+  (path: string): boolean;
+  under?: (dir: string) => boolean;
+  unknown?: () => boolean;
+}
 
 /**
  * The mount points of a `/proc/<pid>/mountinfo` text: each line's fifth field, with the kernel's
@@ -306,17 +324,20 @@ export function mountPoints(mountinfo: string): string[] {
 /**
  * How `liveMountinfo` reads `/proc` (#391): `node:fs` by default, a stand-in in tests. Each call
  * throws as `node:fs` does, with the error's `code` (`ENOENT` for a process that is gone).
+ * `owner` is the uid that owns a path (`stat`).
  */
 export interface ProcReader {
   list(path: string): string[];
   read(path: string): string;
   link(path: string): string;
+  owner(path: string): number;
 }
 
 const NODE_PROC: ProcReader = {
   list: (p) => readdirSync(p),
   read: (p) => readFileSync(p, 'utf8'),
   link: (p) => readlinkSync(p),
+  owner: (p) => statSync(p).uid,
 };
 
 /** Whether `err` says the process or thread is gone. */
@@ -328,15 +349,25 @@ function gone(err: unknown): boolean {
 /**
  * The `mountinfo` of every mount namespace a live process is in (#391), once per namespace (by
  * `ns/mnt`, read again after the `mountinfo` and counted only if unchanged, so a pid reused in
- * between never stands for a namespace it did not read). A process whose own entry can't be read
- * (`EINVAL` once its main thread has exited while other threads run) is read through its threads
- * (`/proc/<pid>/task/<tid>`) until one reads; one that has vanished, or whose every thread is a
- * zombie (it holds no mount namespace), is left out. Undefined, meaning unknown (every path counts
- * as held), when a process that still exists can't be read through any thread, when no table was
- * read at all, or when this process's own mount namespace was not among those read. Throws only
- * if `proc` can't be listed.
+ * between never stands for a namespace it did not read). A process whose own entry can't be read,
+ * for any reason (`EINVAL` once its main thread has exited while other threads run; even `ENOENT`,
+ * which the kernel also returns for a while as a leader thread exits with others still running),
+ * is read through its threads (`/proc/<pid>/task/<tid>`) until one reads; one whose threads can't
+ * be listed because it has vanished (`ENOENT`, `ESRCH`), or whose every thread is a zombie (it
+ * holds no mount namespace), is left out. A process that still exists but can't be read through
+ * any thread is left out too when another user owns it (`stat` of `/proc/<pid>`; with `hidepid`
+ * no other user's process can be read, and one that can't be listed is never seen). Undefined,
+ * meaning unknown (every path counts as held), when a process of this user's (`uid`; or of anyone,
+ * when the uid or the owner can't be told) can't be read through any thread, when no table was
+ * read at all, or when this process's own mount namespace can't be read or was not among those
+ * read. Throws only if `proc` can't be listed.
  */
-export function liveMountinfo(proc = '/proc', fs: ProcReader = NODE_PROC): string[] | undefined {
+export function liveMountinfo(
+  proc = '/proc',
+  fs: ProcReader = NODE_PROC,
+  /** This process's uid; null where there is none to tell (every unreadable process then counts). */
+  uid: number | null = process.getuid?.() ?? null,
+): string[] | undefined {
   const nsOf = (dir: string): string | undefined => {
     try {
       return fs.link(join(dir, 'ns', 'mnt'));
@@ -372,15 +403,25 @@ export function liveMountinfo(proc = '/proc', fs: ProcReader = NODE_PROC): strin
       return gone(err);
     }
   };
+  /** Whether a process that can't be read may be ignored: another user's, or gone meanwhile. */
+  const notMine = (dir: string): boolean => {
+    if (uid === null) return false;
+    try {
+      return fs.owner(dir) !== uid;
+    } catch (err) {
+      return gone(err);
+    }
+  };
   for (const n of fs.list(proc)) {
     if (!/^\d+$/.test(n)) continue;
     const at = join(proc, n);
-    if (readAt(at) !== 'failed') continue;
+    // Gone or not, its threads tell: `ENOENT` may only mean its leader thread is exiting.
+    if (readAt(at) === 'read') continue;
     let tids: string[];
     try {
       tids = fs.list(join(at, 'task'));
     } catch (err) {
-      if (gone(err)) continue;
+      if (gone(err) || notMine(at)) continue;
       return undefined;
     }
     let read = false;
@@ -393,7 +434,7 @@ export function liveMountinfo(proc = '/proc', fs: ProcReader = NODE_PROC): strin
       }
       if (r === 'failed' && !dead(join(at, 'task', t))) live = true;
     }
-    if (!read && live) return undefined;
+    if (!read && live && !notMine(at)) return undefined;
   }
   if (texts.length === 0 || !seen.has(own)) return undefined;
   return texts;
@@ -404,16 +445,19 @@ export function liveMountinfo(proc = '/proc', fs: ProcReader = NODE_PROC): strin
  * question, so a cleanup that finds nothing to remove reads nothing. Off Linux nothing is a mount
  * point for it (the sandbox residue is removed only on Linux, the checkout's placeholders aside).
  * If the mount tables can't be read (`read` throws, returns undefined, or reads no table at all),
- * everything counts as one: nothing is removed.
+ * everything counts as one, and as lying under any directory: nothing is removed, and `unknown()`
+ * says so (false until a question was asked).
  */
 export function liveMountCheck(
   read: () => Iterable<string> | undefined = liveMountinfo,
   platform: NodeJS.Platform = process.platform,
 ): MountCheck {
-  if (platform !== 'linux') return () => false;
+  if (platform !== 'linux') {
+    return Object.assign((_: string) => false, { under: () => false, unknown: () => false });
+  }
   let points: Set<string> | undefined;
   let unknown = false;
-  return (path) => {
+  const load = (): Set<string> => {
     if (points === undefined) {
       points = new Set();
       try {
@@ -428,8 +472,15 @@ export function liveMountCheck(
         unknown = true;
       }
     }
-    return unknown || points.has(path);
+    return points;
   };
+  return Object.assign((path: string) => load().has(path) || unknown, {
+    under: (dir: string) => {
+      const inside = `${dir.replace(/\/+$/, '')}/`;
+      return [...load()].some((p) => p.startsWith(inside)) || unknown;
+    },
+    unknown: () => unknown,
+  });
 }
 
 /**
@@ -657,10 +708,9 @@ export function placeholderSnapshot(
  * `<name>.tacet-kept-<random>`. A directory is removed only while empty (`rmdir` refuses
  * otherwise). An entry that is a mount point in a live process's mount namespace (`mounted`, see
  * `removeSandboxResidue`, asked by the real path of `cwd`, as the mount tables name it; a `cwd`
- * that does not resolve removes nothing) is kept and its path pushed onto `skipped`, if given
- * (#391). Anything
- * that existed before, has content, or is a link is kept, and
- * nothing behind a symlinked parent is touched, so a Worker's own file is never removed unless it
+ * that does not resolve removes nothing; a check that throws counts as held) is kept and its path
+ * pushed onto `skipped`, if given (#391). Anything that existed before, has content, or is a link
+ * is kept, and nothing behind a symlinked parent is touched, so a Worker's own file is never removed unless it
  * is empty and has one of these names (an empty `.env` it wrote is removed too). For a session
  * that never closed (a crash), the Mini-conductor calls it at its next start with the paths the
  * checkout's base commit or HEAD has as `before` (#263). Returns what was removed, relative to `cwd`;
@@ -692,7 +742,14 @@ export function removeSandboxPlaceholders(
       const file = st.isFile() && st.size === 0;
       if (!file && !(st.isDirectory() && readdirSync(full).length === 0)) continue;
       // Held by bubblewrap for a command still running: removing it would lift its protection.
-      if (mounted(full)) {
+      // A check that fails counts as held.
+      let held: boolean;
+      try {
+        held = mounted(full);
+      } catch {
+        held = true;
+      }
+      if (held) {
         skipped?.push(p);
         continue;
       }

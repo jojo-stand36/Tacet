@@ -16,7 +16,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { residueRecord, residueSnapshot } from './placeholders.js';
+import { liveMountCheck, residueRecord, residueSnapshot } from './placeholders.js';
 import {
   CLAUDE_TMP_BUDGET,
   claudeTmpEnv,
@@ -250,29 +250,55 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     expect(existsSync(homeless)).toBe(false);
   });
 
-  it('reads the mount tables afresh for each record, only when it has something to remove', () => {
+  it('reads the mount tables once per sweep, and says when it could not (#391)', () => {
     const cwd = join(root, 'p', 'cwd');
     const home = join(root, 'home');
     mkdirSync(cwd, { recursive: true });
     mkdirSync(home);
     const record = residueRecord(residueSnapshot(cwd, home, 'linux'));
-    leftDir('tacet-c-first1', { host: deadPid(), ns: ns(), residue: record });
-    leftDir('tacet-c-secnd2', { host: deadPid(), ns: ns(), residue: record });
+    const first = leftDir('tacet-c-first1', { host: deadPid(), ns: ns(), residue: record });
+    const second = leftDir('tacet-c-secnd2', { host: deadPid(), ns: ns(), residue: record });
     writeFileSync(join(cwd, '.github'), '');
-    // The first record's cleanup sees `.github` held; the second's, read later, sees it gone.
-    const asked: string[] = [];
     let checks = 0;
-    const fresh = () => {
-      const n = ++checks;
-      return (p: string) => {
-        asked.push(`${n}:${p}`);
-        return n === 1 && p === join(cwd, '.github');
-      };
+    let reads = 0;
+    const once = () => {
+      checks++;
+      return liveMountCheck(() => {
+        reads++;
+        return [`1 1 0:5 /null ${join(cwd, '.github')} ro - devtmpfs udev rw`];
+      }, 'linux');
     };
-    expect(sweepClaudeTmpdirs(root, home, fresh)).toBe(1);
-    expect(checks).toBe(2);
-    expect(asked).toEqual([`1:${join(cwd, '.github')}`, `2:${join(cwd, '.github')}`]);
-    expect(existsSync(join(cwd, '.github'))).toBe(false);
+    let told = 0;
+    expect(sweepClaudeTmpdirs(root, home, once, () => told++)).toBe(0);
+    expect([checks, reads, told]).toEqual([1, 1, 0]);
+    // Mount tables that can't be read: everything stays, and the caller is told, once per sweep.
+    rmSync(join(cwd, '.github'));
+    const unknown = () => liveMountCheck(() => undefined, 'linux');
+    expect(sweepClaudeTmpdirs(root, home, unknown, () => told++)).toBe(0);
+    expect(told).toBe(1);
+    for (const d of [first, second]) {
+      expect(existsSync(d)).toBe(true);
+      expect(existsSync(`${d}.owner`)).toBe(true);
+    }
+    // No dir to remove: nothing is read.
+    rmSync(first, { recursive: true });
+    rmSync(second, { recursive: true });
+    checks = 0;
+    expect(sweepClaudeTmpdirs(root, home, once, () => told++)).toBe(0);
+    expect(checks).toBe(0);
+  });
+
+  it("keeps a dead host's dir and its record while a mount point lies inside it (#391)", () => {
+    const dir = leftDir('tacet-c-mntin1', { host: deadPid(), ns: ns() });
+    const inside = join(dir, 'claude-0', '.claude');
+    mkdirSync(inside, { recursive: true });
+    const holding = () => liveMountCheck(() => [`1 1 0:5 / ${inside} ro - tmpfs t rw`], 'linux');
+    expect(sweepClaudeTmpdirs(root, undefined, holding)).toBe(0);
+    expect(existsSync(inside)).toBe(true);
+    expect(existsSync(`${dir}.owner`)).toBe(true);
+    expect(sweepClaudeTmpdirs(root, undefined, () => liveMountCheck(() => [''], 'linux'))).toBe(1);
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(`${dir}.owner`)).toBe(false);
   });
 
   it('still removes the dir of a record whose residue does not read back, for any HOME (#391)', () => {
@@ -297,7 +323,7 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     writeFileSync(join(home, '.ssh'), '');
     const holding = () => (p: string) => p === join(cwd, '.github');
     const kept = releaseSessionResidue([{ residue, tmpDir: dir }], holding);
-    expect(kept).toEqual([{ residue, tmpDir: dir }]);
+    expect(kept).toEqual([{ residue, tmpDir: dir, skipped: ['.github'] }]);
     expect(existsSync(join(cwd, '.github'))).toBe(true);
     expect(existsSync(join(home, '.ssh'))).toBe(false);
     expect(existsSync(dir)).toBe(true);
@@ -312,6 +338,87 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     const other = makeClaudeTmpdir(root, 'linux').dir as string;
     expect(releaseSessionResidue([{ tmpDir: other }, { residue }], holding)).toEqual([]);
     expect(existsSync(other)).toBe(false);
+  });
+
+  it('tries again only the entries a close kept, never one made since (#391)', () => {
+    const cwd = join(root, 'p', 'cwd');
+    const home = join(root, 'home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home);
+    const residue = residueSnapshot(cwd, home, 'linux');
+    const { dir } = makeClaudeTmpdir(root, 'linux', residue);
+    if (!dir) throw new Error('no dir');
+    writeFileSync(join(cwd, '.github'), '');
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+    const held = new Set([join(cwd, '.github'), join(home, '.local', 'bin')]);
+    const kept = releaseSessionResidue([{ residue, tmpDir: dir }], () => (p) => held.has(p));
+    expect(kept[0]?.skipped?.slice().sort()).toEqual(['.github', join('~', '.local', 'bin')]);
+    // Made after the close, by the user or another session, with names from the lists.
+    writeFileSync(join(cwd, '.vscode'), '');
+    writeFileSync(join(home, '.zshenv'), '');
+    mkdirSync(join(root, 'p', '.claude'));
+    expect(releaseSessionResidue(kept, () => () => false)).toEqual([]);
+    // What it kept goes, `.local` with the `bin` it held; what was made since stays.
+    for (const p of [join(cwd, '.github'), join(home, '.local'), dir, `${dir}.owner`]) {
+      expect(existsSync(p), p).toBe(false);
+    }
+    for (const p of [join(cwd, '.vscode'), join(home, '.zshenv'), join(root, 'p', '.claude')]) {
+      expect(existsSync(p), p).toBe(true);
+    }
+  });
+
+  it('keeps the private dir and its record while a mount point lies inside it (#391)', () => {
+    const { dir } = makeClaudeTmpdir(root, 'linux');
+    if (!dir) throw new Error('no dir');
+    const inside = join(dir, 'claude-0', '.claude');
+    mkdirSync(inside, { recursive: true });
+    const holding = () => liveMountCheck(() => [`1 1 0:5 / ${inside} ro - tmpfs t rw`], 'linux');
+    const kept = releaseSessionResidue([{ tmpDir: dir }], holding);
+    expect(kept).toEqual([{ tmpDir: dir, skipped: [] }]);
+    expect(existsSync(inside)).toBe(true);
+    expect(existsSync(`${dir}.owner`)).toBe(true);
+    expect(releaseSessionResidue(kept, () => liveMountCheck(() => [''], 'linux'))).toEqual([]);
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(`${dir}.owner`)).toBe(false);
+  });
+
+  it('keeps the entry, the dir and its record when the cleanup or the mount check fails (#391)', () => {
+    const cwd = join(root, 'p', 'cwd');
+    mkdirSync(cwd, { recursive: true });
+    const residue = residueSnapshot(cwd, undefined, 'linux');
+    const { dir } = makeClaudeTmpdir(root, 'linux', residue);
+    if (!dir) throw new Error('no dir');
+    writeFileSync(join(cwd, '.github'), '');
+    const none = () => () => false;
+    // The cleanup throws: the session is kept as it was.
+    const broken = Object.defineProperty({ ...residue }, 'cwd', {
+      get: () => {
+        throw new Error('unreadable');
+      },
+    });
+    const s = { residue: broken, tmpDir: dir };
+    expect(releaseSessionResidue([s], none)).toEqual([s]);
+    // The mount check can't be made, or throws when asked: kept too.
+    const failing = () => {
+      throw new Error('no /proc');
+    };
+    const throwing = () => () => {
+      throw new Error('no /proc');
+    };
+    expect(releaseSessionResidue([{ residue, tmpDir: dir }], failing)).toHaveLength(1);
+    const kept = releaseSessionResidue([{ residue, tmpDir: dir }], throwing);
+    expect(kept).toEqual([{ residue, tmpDir: dir, skipped: ['.github'] }]);
+    expect(existsSync(join(cwd, '.github'))).toBe(true);
+    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(`${dir}.owner`)).toBe(true);
+    // Mount tables that can't be read: kept, and the caller told.
+    let told = 0;
+    const unknown = () => liveMountCheck(() => undefined, 'linux');
+    expect(releaseSessionResidue(kept, unknown, () => told++)).toHaveLength(1);
+    expect(told).toBe(1);
+    expect(releaseSessionResidue(kept, none)).toEqual([]);
+    expect(existsSync(join(cwd, '.github'))).toBe(false);
+    expect(existsSync(dir)).toBe(false);
   });
 
   it("removes a dir whose host is gone, in this namespace, and the dir's record", () => {

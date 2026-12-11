@@ -128,8 +128,9 @@ export interface ClaudeSdkAdapterOptions {
    */
   tmpRoot?: string;
   /**
-   * For tests: a fresh check of which paths a live process holds as mount points, asked for each
-   * cleanup of a session's sandbox residue (#391). Default: the live mount tables.
+   * For tests: a fresh check of which paths a live process holds as mount points, asked once for
+   * each cleanup of sandbox residue (a start's, a close's, the sweep's; #391). Default: the live
+   * mount tables.
    */
   mountCheck?: () => MountCheck;
   /**
@@ -289,8 +290,19 @@ export class ClaudeSdkAdapter implements AgentAdapter {
    * temp dirs: tried again at each start and close (#391).
    */
   #held: HeldResidue[] = [];
+  /** Whether `onWarning` was told that the mount tables could not be read (#391): once. */
+  #warnedMounts = false;
   /** Config roots already swept by this adapter (#237). */
   readonly #sweptRoots = new Set<string>();
+
+  /** Told once per adapter that the residue cleanup can't tell what is held, so it keeps it all. */
+  readonly #mountsUnknown = (): void => {
+    if (this.#warnedMounts) return;
+    this.#warnedMounts = true;
+    this.#opts.onWarning?.(
+      "can't read which files and folders running sandboxed commands hold (in /proc): the empty files and folders Claude Code's sandbox leaves, and the sessions' private temp dirs, are kept rather than removed (#391)",
+    );
+  };
 
   constructor(opts: ClaudeSdkAdapterOptions = {}) {
     this.#opts = opts;
@@ -346,10 +358,10 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       } catch {
         // Tried again by the next Mini-conductor that starts.
       }
-      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck);
+      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
     }
     // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
-    this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck);
+    this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck, this.#mountsUnknown);
     // The sandbox the scrub turns on leaves empty placeholders in the checkout and the HOME it
     // runs with, and mount points there and above when Claude Code dies mid-command; removed at
     // close, or by the sweep when the host died (#263, #391).
@@ -704,6 +716,7 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       this.#held = releaseSessionResidue(
         [...this.#held, { residue: s.placeholders, tmpDir: s.tmpDir }],
         this.#opts.mountCheck,
+        this.#mountsUnknown,
       );
       this.#setState(s, 'done');
       s.events.end();

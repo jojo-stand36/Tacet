@@ -16,6 +16,7 @@ export {
   ANCESTOR_PLACEHOLDERS,
   CHECKOUT_RESIDUE,
   HOME_PLACEHOLDERS,
+  liveMountCheck,
   type MountCheck,
   placeholderSnapshot,
   removeSandboxPlaceholders,
