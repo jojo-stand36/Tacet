@@ -11,10 +11,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Options, query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import { EventTap } from '@tacet/core/testing';
@@ -76,12 +77,49 @@ function testUser(): { uid: number; gid: number } | undefined {
   return undefined;
 }
 
+/** The repo root, and the vitest the root run starts as the test user. */
+const REPO = join(SELF, '..', '..', '..', '..', '..');
+const vitestDir = (): string => realpathSync(join(REPO, 'node_modules', 'vitest'));
+
+/**
+ * The first directory on the way to the repo or to vitest (whose real path may be elsewhere, in a
+ * store) that `user` can't enter, judged by its mode alone (its primary group only): undefined
+ * when it can reach both.
+ */
+function unreachable(user: { uid: number; gid: number }): string | undefined {
+  let targets: string[];
+  try {
+    targets = [realpathSync(REPO), vitestDir()];
+  } catch (err) {
+    return `${REPO}: ${(err as Error).message}`;
+  }
+  for (const t of targets) {
+    for (let at = t; ; at = dirname(at)) {
+      const st = statSync(at);
+      const x =
+        st.uid === user.uid
+          ? st.mode & 0o100
+          : st.gid === user.gid
+            ? st.mode & 0o010
+            : st.mode & 0o001;
+      if (!x) return at;
+      if (dirname(at) === at) break;
+    }
+  }
+  return undefined;
+}
+
 /** Why the live check can't run here, if it can't. */
 function skipReason(): string | undefined {
   if (process.platform !== 'linux') return 'Linux only (the scrub write roots are Linux, #390)';
   if (!onPath('bwrap') || !onPath('socat')) return 'needs bubblewrap and socat on PATH';
   if (process.getuid?.() === 0) {
-    if (!testUser()) return 'running as root with no non-root user (set TACET_TEST_UID)';
+    const user = testUser();
+    if (!user) return 'running as root with no non-root user (set TACET_TEST_UID)';
+    const blocked = unreachable(user);
+    if (blocked) {
+      return `running as root, and uid ${user.uid} can't reach the repo or node_modules: ${blocked} needs search (x) permission for it`;
+    }
     return undefined;
   }
   if (CHILD_HOME) return undefined;
@@ -132,16 +170,13 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
           chownSync(d, user.uid, user.gid);
           chmodSync(d, 0o700);
         }
-        const vitest = join(
-          realpathSync(join(SELF, '..', '..', '..', '..', '..', 'node_modules', 'vitest')),
-          'vitest.mjs',
-        );
+        const vitest = join(vitestDir(), 'vitest.mjs');
         const out = await new Promise<{ code: number | null; text: string }>((resolve) => {
           const c = spawn(
             process.execPath,
             [vitest, 'run', '--configLoader', 'runner', SELF, '-t', TITLE],
             {
-              cwd: join(SELF, '..', '..', '..', '..', '..'),
+              cwd: REPO,
               uid: user.uid,
               gid: user.gid,
               env: {
@@ -349,7 +384,8 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       tmp: false,
       varTmp: false,
     });
-    expect(seen).toMatch(/\/tmp\/tacet-393-\S+: Read-only file system/);
+    // `/tmp` itself, not `/var/tmp`.
+    expect(seen).toMatch(/(?:^|\s)\/tmp\/tacet-393-\S+: Read-only file system/m);
     expect(code('/tmp')).not.toBe('0');
     expect(code('/var/tmp')).not.toBe('0');
     // A toolchain dir the read block re-opens is re-opened read-only.
