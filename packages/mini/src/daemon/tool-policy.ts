@@ -211,6 +211,11 @@ export type ToolDecision =
  * Claude Code that walks links would need a walk here; `daemon-claude.test.ts` fails if the
  * pinned binary starts to.
  *
+ * Glob's pattern is read by ripgrep as a gitignore line: a leading `!` is an exclude and a leading
+ * `#` a comment (`!nothing/*` and `#x` list everything below the start), and a pattern without a
+ * `/` inside matches at any depth (`key.txt` lists `secrets/key.txt`). Those are matched on their
+ * whole start (#387).
+ *
  * Glob also drops a relative pattern's leading directories, never its last segment, when they
  * repeat the end of its absolute search path (or cwd) and are not real, non-symlink directories
  * there (`O7o`/`D7o`: from `src`, `src/secret*` lists `secret*` in `src`, not `src/src/secret*`;
@@ -300,8 +305,13 @@ export function decideToolRequest(req: ToolRequest, worktree: string): ToolDecis
   const from = both.length ? both : [''];
   const pattern =
     typeof fields.pattern === 'string' && spec.globs.includes('pattern') ? fields.pattern : '';
+  // ripgrep reads the pattern as a gitignore line (#387): a leading `!` is an exclude and a
+  // leading `#` a comment, so `!nothing/*` and `#x` list everything, and a pattern with no `/`
+  // but a trailing one matches at any depth (`key.txt` lists `secrets/key.txt`). Those are matched
+  // on their whole start; only a pattern with a `/` inside is anchored where it starts.
+  const anchored = !/^[!#]/.test(pattern) && pattern.replace(/\/+$/, '').includes('/');
   const lead: string[] = [];
-  for (const seg of pattern.split('/')) {
+  for (const seg of anchored ? pattern.split('/') : []) {
     if (seg === '.') continue;
     if (seg === '' || /[*?[\]]/.test(seg)) break;
     lead.push(seg);

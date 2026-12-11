@@ -550,6 +550,17 @@ describe('decideToolRequest: unattended Worker tool policy (#200)', () => {
       expect(verdict('secrets/**', 'Glob', { pattern: 'secrets/*' })).toBe('deny');
       expect(verdict('secrets/**', 'Glob', { pattern: 'src/*.ts' })).toBeUndefined();
       expect(verdict('secrets/**', 'Glob', { pattern: '**/*.ts' })).toBe('deny');
+      // ripgrep reads the pattern as a gitignore line: a leading `!` is an exclude, a leading `#`
+      // a comment, and a pattern with no `/` inside matches at any depth (#387).
+      expect(verdict('secrets/**', 'Glob', { pattern: '!nothing/*' })).toBe('deny');
+      expect(verdict('secrets/**', 'Glob', { pattern: '#nothing/*' })).toBe('deny');
+      expect(verdict('secrets/**', 'Glob', { pattern: '#' })).toBe('deny');
+      expect(verdict('secrets/**', 'Glob', { pattern: 'k' })).toBe('deny');
+      expect(verdict('secrets/**', 'Glob', { pattern: 'k/' })).toBe('deny');
+      expect(verdict('secrets/**', 'Glob', { pattern: './!nothing/*' })).toBeUndefined();
+      expect(verdict('secrets/**', 'Glob', { pattern: 'src/a.ts' })).toBeUndefined();
+      expect(verdict('secrets/**', 'Glob', { pattern: '!*.ts', path: 'src' })).toBeUndefined();
+      expect(verdict('secrets/**', 'Glob', { pattern: 'a.ts', path: 'src' })).toBeUndefined();
       // Through a symlink in the pattern's literal directories, or in its path.
       symlinkSync(join(wt, 'secrets'), join(wt, 'link'));
       mkdirSync(join(wt, 'dir'));
