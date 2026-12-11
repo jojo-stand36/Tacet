@@ -280,6 +280,8 @@ export class PtyAdapter implements AgentAdapter {
   readonly #sessions = new Map<string, Session>();
   readonly #hooks = new HookServer();
   #swept = false;
+  /** Whether the private temp dirs crashed hosts left were swept (#326, #391). */
+  #sweptTmp = false;
   /** Claude config roots (`<repo state>/claude-pty`) already swept for old sessions. */
   readonly #sweptRoots = new Set<string>();
 
@@ -313,7 +315,6 @@ export class PtyAdapter implements AgentAdapter {
       } catch {
         // Tried again by the next adapter that starts.
       }
-      sweepClaudeTmpdirs(this.#opts.tmpRoot);
     }
 
     // Environment: the allowlist of the user's (#147), checked for an API key, then Tacet's own.
@@ -335,6 +336,12 @@ export class PtyAdapter implements AgentAdapter {
     // The commands the Worker runs never see its key (#150).
     const scrub = !(this.#opts.subprocessScrub === false && this.#opts.spawn);
     const env = scrub ? { ...withSubprocessScrub(keyed), ...SANDBOX_ENV } : keyed;
+    if (!this.#sweptTmp) {
+      // Once per adapter, before this session's snapshot, so what the sweep removes is not taken
+      // for the user's; its records must name the HOME this adapter's sessions run with (#391).
+      this.#sweptTmp = true;
+      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME);
+    }
 
     const vendorSessionId = opts.resume?.vendorSessionId ?? randomUUID();
     const handle: SessionHandle = { id: randomUUID(), vendorSessionId };
@@ -660,8 +667,10 @@ export class PtyAdapter implements AgentAdapter {
     // Claude Code has exited: its transcript is complete.
     this.#usage(s);
     for (const f of s.files) removeSessionFile(f);
-    if (s.placeholders) removeSandboxResidue(s.placeholders);
-    if (s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+    // A command Claude Code left running still holds some as mount points: they, the private temp
+    // dir and its record (which names them) stay, for the sweep once this host is gone (#391).
+    const held = s.placeholders ? removeSandboxResidue(s.placeholders).skipped.length > 0 : false;
+    if (s.tmpDir && !held) releaseClaudeTmpdir(s.tmpDir);
     await this.#hooks.unregister(s.hookKey);
     this.#setState(s, 'done');
     s.events.end();

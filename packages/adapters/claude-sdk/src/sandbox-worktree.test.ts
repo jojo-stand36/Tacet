@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
   constants,
@@ -18,7 +18,16 @@ import { basename, delimiter, dirname, join, sep } from 'node:path';
 import { EventTap } from '@tacet/core/testing';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ClaudeSdkAdapter } from './adapter.js';
-import { SANDBOX_MOUNT_POINTS } from './placeholders.js';
+import {
+  ANCESTOR_PLACEHOLDERS,
+  liveMountCheck,
+  placeholderSnapshot,
+  removeSandboxResidue,
+  residueSnapshot,
+  SANDBOX_MOUNT_POINTS,
+  type SandboxResidue,
+} from './placeholders.js';
+import { sweepClaudeTmpdirs } from './private-tmp.js';
 import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messages-api.js';
 
 const onPath = (name: string) =>
@@ -294,8 +303,10 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
   /**
    * #391: Claude Code that dies while a sandboxed command runs leaves bubblewrap's mount points
    * (seen live on 2.1.319: a dozen 0444 entries in the checkout, `.claude/` and `.mcp.json` above
-   * it, an empty `.git` in a plain cwd). The adapter's close removes them by the #263 rule. Linux
-   * only: the mount points are bubblewrap's.
+   * it, an empty `.git` in a plain cwd). The command it ran keeps running, and bubblewrap still
+   * holds them as mount points: the adapter's close keeps them, and the private temp dir with its
+   * record, so its protection stays; once the command is gone the sweep removes them by the #263
+   * rule. Linux only: the mount points are bubblewrap's.
    */
   for (const kind of ['linked worktree', 'plain cwd'] as const) {
     it.runIf(process.platform === 'linux')(
@@ -322,8 +333,12 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           cwd = join(base, 'p', 'cwd');
           mkdirSync(cwd, { recursive: true });
         }
-        // Above the test's own dir: the shared temp dir, which may hold them already.
-        const above = ['.claude', '.mcp.json'].filter((n) => !existsSync(join(dirname(base), n)));
+        // Above the test's own dir: the shared temp dir, which may hold some already.
+        const above = placeholderSnapshot(dirname(base), ANCESTOR_PLACEHOLDERS);
+        const newAbove = () =>
+          ANCESTOR_PLACEHOLDERS.filter((p) => !above.has(p) && existsSync(join(dirname(base), p)));
+        // What the run may leave there, removed in `finally` if it fails halfway.
+        const shared: SandboxResidue = residueSnapshot(cwd, home, 'linux');
         const before = tree(base);
         const adapter = new ClaudeSdkAdapter({
           authRoute: 'api_key',
@@ -367,8 +382,33 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           const leftInCwd = killed.filter(inCwd).map((p) => join(base, p).slice(cwd.length + 1));
           expect(leftInCwd).toEqual(expect.arrayContaining([...SANDBOX_MOUNT_POINTS]));
           if (kind === 'plain cwd') expect(leftInCwd).toContain('.git');
+          // The command still runs, under bubblewrap: its mount points are live.
+          const held = processesIn(base);
+          expect(held.length).toBeGreaterThan(0);
+          expect(liveMountCheck()(join(cwd, mounted))).toBe(true);
           await adapter.close(h);
           h = undefined;
+          // Close keeps what the command holds, and the private dir and its record for the sweep.
+          for (const p of SANDBOX_MOUNT_POINTS) expect(existsSync(join(cwd, p)), p).toBe(true);
+          const kept = readdirSync(short);
+          expect(kept).toHaveLength(2);
+          // The command ends; the host is taken for gone, so the next sweep removes the rest.
+          for (const p of held) {
+            try {
+              process.kill(p.pid, 'SIGKILL');
+            } catch {
+              // Gone.
+            }
+          }
+          await until(() => processesIn(base).length === 0, 10_000, 'the command to end');
+          await until(() => !liveMountCheck()(join(cwd, mounted)), 10_000, 'its mount points');
+          const record = join(short, kept.find((n) => n.endsWith('.owner')) ?? '');
+          const owner = JSON.parse(readFileSync(record, 'utf8')) as { host: number };
+          // A pid that is certainly gone: a child that ran and was reaped.
+          owner.host = spawnSync(process.execPath, ['-e', '']).pid as number;
+          writeFileSync(record, JSON.stringify(owner));
+          expect(sweepClaudeTmpdirs(short, home)).toBe(1);
+          expect(readdirSync(short)).toEqual([]);
           const changed = [...tree(base)]
             .filter(([p, v]) => before.get(p) !== v)
             .map(([p]) => p)
@@ -387,10 +427,12 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
             `#391 ${kind}: left after the kill ${killed.length} entries, after close: ${changed}`,
           );
           expect(changed).toEqual([]);
-          expect(above.filter((n) => existsSync(join(dirname(base), n)))).toEqual([]);
+          // Nothing new in the shared temp dir above the test's own.
+          expect(newAbove()).toEqual([]);
         } finally {
           if (h) await adapter.close(h).catch(() => undefined);
-          // Whatever still runs there (the command Claude Code left), then the dirs.
+          // Whatever still runs there (the command Claude Code left), then what it left in the
+          // shared temp dir, then the dirs.
           for (const p of processesIn(base)) {
             try {
               process.kill(p.pid, 'SIGKILL');
@@ -398,6 +440,10 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
               // Gone.
             }
           }
+          await until(() => processesIn(base).length === 0, 10_000, 'the command to end').catch(
+            () => undefined,
+          );
+          removeSandboxResidue(shared);
           rmSync(base, { recursive: true, force: true });
           rmSync(short, { recursive: true, force: true });
         }

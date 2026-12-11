@@ -181,19 +181,47 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     mkdirSync(join(root, 'p', '.claude'));
     const record = residueRecord(residue);
     const live = leftDir('tacet-c-live01', { host: process.pid, ns: ns(), residue: record });
-    expect(sweepClaudeTmpdirs(root)).toBe(0);
+    expect(sweepClaudeTmpdirs(root, home)).toBe(0);
     // Its host runs: the session may too, so nothing of it is touched.
     for (const f of left) expect(existsSync(f), f).toBe(true);
     rmSync(live, { recursive: true });
     rmSync(`${live}.owner`);
     const dead = leftDir('tacet-c-dead01', { host: deadPid(), ns: ns(), residue: record });
-    expect(sweepClaudeTmpdirs(root)).toBe(1);
+    // Read by a sweeper whose sessions run with another HOME: its residue is not trusted.
+    expect(sweepClaudeTmpdirs(root, join(root, 'p'))).toBe(1);
+    for (const f of left) expect(existsSync(f), f).toBe(true);
+    leftDir('tacet-c-dead01', { host: deadPid(), ns: ns(), residue: record });
+    expect(sweepClaudeTmpdirs(root, home)).toBe(1);
     expect(existsSync(dead)).toBe(false);
     for (const f of left) expect(existsSync(f), f).toBe(false);
     expect(existsSync(join(cwd, '.git'))).toBe(false);
     expect(existsSync(join(root, 'p', '.claude'))).toBe(false);
     // The Worker's own, there before: kept.
     expect(readFileSync(join(cwd, '.vscode'), 'utf8')).toBe('mine');
+  });
+
+  it('keeps the dir and its record while a sandboxed command still holds an entry (#391)', () => {
+    const cwd = join(root, 'p', 'cwd');
+    const home = join(root, 'home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home);
+    const residue = residueSnapshot(cwd, home, 'linux');
+    writeFileSync(join(cwd, '.github'), '');
+    writeFileSync(join(cwd, '.bashrc'), '');
+    const record = residueRecord(residue);
+    const dir = leftDir('tacet-c-held01', { host: deadPid(), ns: ns(), residue: record });
+    // The command Claude Code left still runs: bubblewrap holds `.github` as a mount point.
+    const held = (p: string) => p === join(cwd, '.github');
+    expect(sweepClaudeTmpdirs(root, home, held)).toBe(0);
+    expect(existsSync(join(cwd, '.github'))).toBe(true);
+    expect(existsSync(join(cwd, '.bashrc'))).toBe(false);
+    expect(existsSync(dir)).toBe(true);
+    expect(existsSync(`${dir}.owner`)).toBe(true);
+    // The command is gone: the next sweep removes the rest, then the dir and its record.
+    expect(sweepClaudeTmpdirs(root, home, () => false)).toBe(1);
+    expect(existsSync(join(cwd, '.github'))).toBe(false);
+    expect(existsSync(dir)).toBe(false);
+    expect(existsSync(`${dir}.owner`)).toBe(false);
   });
 
   it('still removes the dir of a record whose residue does not read back (#391)', () => {

@@ -4,6 +4,7 @@ import {
   lstatSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmdirSync,
@@ -203,54 +204,157 @@ export interface SandboxResidue {
  * Snapshot the checkout, its ancestors, the main checkout of a linked worktree and `home` (the
  * HOME the session runs with) before a session under the sandbox starts. All but the checkout
  * only on Linux, where they were observed: elsewhere removing them would risk the races
- * `removeSandboxPlaceholders` narrows for no gain.
+ * `removeSandboxPlaceholders` narrows for no gain. The checkout and HOME are recorded by their
+ * real paths, so the removal can refuse either if a symlink takes its place later.
  */
 export function residueSnapshot(
   cwd: string,
   home: string | undefined,
   platform: NodeJS.Platform = process.platform,
 ): SandboxResidue {
-  const r: SandboxResidue = { cwd, before: placeholderSnapshot(cwd) };
+  const at = realOr(cwd);
+  const r: SandboxResidue = { cwd: at, before: placeholderSnapshot(at) };
   if (platform !== 'linux') return r;
-  if (!exists(join(cwd, '.git'))) r.gitMissing = true;
-  r.ancestors = residueDirs(cwd, home).map((dir) => ({
+  if (!exists(join(at, '.git'))) r.gitMissing = true;
+  r.ancestors = residueDirs(at, home).map((dir) => ({
     dir,
     before: placeholderSnapshot(dir, ANCESTOR_PLACEHOLDERS),
   }));
-  if (home !== undefined)
-    r.home = { dir: home, before: placeholderSnapshot(home, HOME_PLACEHOLDERS) };
+  if (home !== undefined) {
+    const h = realOr(home);
+    r.home = { dir: h, before: placeholderSnapshot(h, HOME_PLACEHOLDERS) };
+  }
   return r;
+}
+
+/** What `removeSandboxResidue` did, each path in the form of its return (#391). */
+export interface ResidueCleanup {
+  removed: string[];
+  /**
+   * Empty entries it would have removed but kept, because each is a mount point in a live
+   * process's mount namespace: a sandboxed command still runs (#391). For a later sweep.
+   */
+  skipped: string[];
 }
 
 /**
  * Remove what the session's sandbox left (#263, #391): the placeholders and mount points in the
  * checkout, its ancestors, the main checkout and `home` that were not there before and are still
- * empty (`removeSandboxPlaceholders`), and an empty `.git` in a cwd that had none (never one that
- * has a `HEAD`). A placeholder another session running at the same time made looks new to this
- * one and is removed too, and that session's sandbox may make it again; it is still only ever an
- * empty entry. Returns what was removed: relative to the cwd, `~/` for HOME, absolute for the rest.
+ * empty (`removeSandboxPlaceholders`), and an empty `.git` in a cwd that had none. The checkout,
+ * HOME and each ancestor must still be real directories (never a symlink, nor reached through
+ * one), or nothing in it is touched. A placeholder another session running at the same time made
+ * looks new to this one and is removed too, and that session's sandbox may make it again; it is
+ * still only ever an empty entry. An entry that is a mount point in any live process's mount
+ * namespace (`mounted`: by default `/proc/<pid>/mountinfo`, Linux only) is kept and returned as
+ * skipped: bubblewrap holds a write-denied path there for a sandboxed command still running (the
+ * session's own, left by a Claude Code that died, or a concurrent session's), and removing it would
+ * let that command write the path on the host (verified live, #391). Paths are relative to the
+ * cwd, `~/` for HOME, absolute for the rest.
  */
-export function removeSandboxResidue(r: SandboxResidue): string[] {
-  const removed = removeSandboxPlaceholders(r.cwd, r.before);
-  if (r.gitMissing && !hasHead(join(r.cwd, '.git'))) {
-    removed.push(...removeSandboxPlaceholders(r.cwd, new Set(), ['.git']));
-  }
+export function removeSandboxResidue(
+  r: SandboxResidue,
+  mounted: MountCheck = liveMountCheck(),
+): ResidueCleanup {
+  const removed: string[] = [];
+  const skipped: string[] = [];
+  const inDir = (
+    dir: string,
+    before: ReadonlySet<string>,
+    list: readonly string[],
+    as: (p: string) => string,
+  ) => {
+    if (!isRealDir(dir)) return;
+    const kept: string[] = [];
+    removed.push(...removeSandboxPlaceholders(dir, before, list, mounted, kept).map(as));
+    skipped.push(...kept.map(as));
+  };
+  const own = (p: string) => p;
+  inDir(r.cwd, r.before, CHECKOUT_RESIDUE, own);
+  // An empty `.git` only: `rmdir` refuses one with anything in it (a repo's `HEAD`, say).
+  if (r.gitMissing) inDir(r.cwd, new Set(), ['.git'], own);
   for (const a of r.ancestors ?? []) {
-    if (!isRealDir(a.dir)) continue;
-    removed.push(
-      ...removeSandboxPlaceholders(a.dir, a.before, ANCESTOR_PLACEHOLDERS).map((p) =>
-        join(a.dir, p),
-      ),
+    inDir(a.dir, a.before, ANCESTOR_PLACEHOLDERS, (p) => join(a.dir, p));
+  }
+  if (r.home) inDir(r.home.dir, r.home.before, HOME_PLACEHOLDERS, (p) => join('~', p));
+  return { removed, skipped };
+}
+
+/**
+ * Whether `path` is a mount point now (#391): in the adapters, in the mount namespace of some live
+ * process, where bubblewrap mounts each write-denied path while a sandboxed command runs.
+ */
+export type MountCheck = (path: string) => boolean;
+
+/**
+ * The mount points of a `/proc/<pid>/mountinfo` text: each line's fifth field, with the kernel's
+ * octal escapes (`\040` for a space, `\011`, `\012`, `\134`) undone. The paths are as the
+ * process sees them from its root; for bubblewrap's binds of the sandbox (`--ro-bind / /` and the
+ * deny paths over it) that is the same path as on the host.
+ */
+export function mountPoints(mountinfo: string): string[] {
+  const out: string[] = [];
+  for (const line of mountinfo.split('\n')) {
+    const at = line.split(' ')[4];
+    if (at === undefined || at === '') continue;
+    out.push(
+      at.replace(/\\([0-7]{3})/g, (_, o: string) => String.fromCharCode(Number.parseInt(o, 8))),
     );
   }
-  if (r.home) {
-    removed.push(
-      ...removeSandboxPlaceholders(r.home.dir, r.home.before, HOME_PLACEHOLDERS).map((p) =>
-        join('~', p),
-      ),
-    );
+  return out;
+}
+
+/**
+ * The `mountinfo` of every mount namespace a live process is in, once per namespace (by
+ * `/proc/<pid>/ns/mnt`; a process whose namespace can't be read is read anyway). A process that
+ * can't be read (gone, another user's) is left out. Throws only if `proc` can't be listed.
+ */
+export function* liveMountinfo(proc = '/proc'): Generator<string> {
+  const names = readdirSync(proc);
+  const seen = new Set<string>();
+  for (const n of names) {
+    if (!/^\d+$/.test(n)) continue;
+    let ns: string | undefined;
+    try {
+      ns = readlinkSync(join(proc, n, 'ns', 'mnt'));
+    } catch {
+      ns = undefined;
+    }
+    if (ns !== undefined && seen.has(ns)) continue;
+    let text: string;
+    try {
+      text = readFileSync(join(proc, n, 'mountinfo'), 'utf8');
+    } catch {
+      continue;
+    }
+    if (ns !== undefined) seen.add(ns);
+    yield text;
   }
-  return removed;
+}
+
+/**
+ * A `MountCheck` over the live processes' mount namespaces (#391), read once, on its first
+ * question, so a cleanup that finds nothing to remove reads nothing. Off Linux nothing is a mount
+ * point for it (the sandbox residue is removed only on Linux, the checkout's placeholders aside).
+ * If the mount tables can't be read at all, everything counts as one: nothing is removed.
+ */
+export function liveMountCheck(
+  read: () => Iterable<string> = liveMountinfo,
+  platform: NodeJS.Platform = process.platform,
+): MountCheck {
+  if (platform !== 'linux') return () => false;
+  let points: Set<string> | undefined;
+  let unknown = false;
+  return (path) => {
+    if (points === undefined) {
+      points = new Set();
+      try {
+        for (const text of read()) for (const p of mountPoints(text)) points.add(p);
+      } catch {
+        unknown = true;
+      }
+    }
+    return unknown || points.has(path);
+  };
 }
 
 /**
@@ -332,11 +436,19 @@ export function residueRecord(r: SandboxResidue): ResidueRecord {
 }
 
 /**
- * A residue snapshot read back from a record, or undefined if it is not one: every directory
- * absolute, every `before` entry a name its list has (so a record can only ever make the removal
- * keep more, never name other paths).
+ * A residue snapshot read back from a record, or undefined if it is not one. The record lives in
+ * the temp root, where a sandboxed command or any process of the user's can write, so it is
+ * trusted only to make the removal keep more: every directory absolute and every `before` entry
+ * a name its list has; its HOME the sweeping adapter's own (`home`, compared after symlinks; none
+ * on both sides, or the same); the checkout and HOME real directories (never a symlink, nor
+ * reached through one); and its ancestors recomputed from the checkout and HOME as at the start
+ * (`residueDirs`), each taking the recorded `before` only when the record has that dir (a dir it
+ * names that is not one of them is ignored, one it lacks is skipped).
  */
-export function residueFromRecord(o: unknown): SandboxResidue | undefined {
+export function residueFromRecord(
+  o: unknown,
+  home: string | undefined,
+): SandboxResidue | undefined {
   const dir = (v: unknown, list: readonly string[]): ResidueDir | undefined => {
     if (typeof v !== 'object' || v === null) return undefined;
     const { dir: d, before: b } = v as { dir?: unknown; before?: unknown };
@@ -347,19 +459,23 @@ export function residueFromRecord(o: unknown): SandboxResidue | undefined {
   if (typeof o !== 'object' || o === null) return undefined;
   const rec = o as Partial<Record<keyof ResidueRecord, unknown>>;
   const cwd = dir({ dir: rec.cwd, before: rec.before }, CHECKOUT_RESIDUE);
-  if (!cwd) return undefined;
+  if (!cwd || !isRealDir(cwd.dir)) return undefined;
   const r: SandboxResidue = { cwd: cwd.dir, before: cwd.before };
   if (rec.gitMissing === true) r.gitMissing = true;
+  if (rec.home !== undefined) {
+    const h = dir(rec.home, HOME_PLACEHOLDERS);
+    if (!h || home === undefined || h.dir !== realOr(home) || !isRealDir(h.dir)) return undefined;
+    r.home = h;
+  } else if (home !== undefined) return undefined;
   if (rec.ancestors !== undefined) {
     if (!Array.isArray(rec.ancestors)) return undefined;
-    const ancestors = rec.ancestors.map((a) => dir(a, ANCESTOR_PLACEHOLDERS));
-    if (!ancestors.every((a): a is ResidueDir => a !== undefined)) return undefined;
-    r.ancestors = ancestors;
-  }
-  if (rec.home !== undefined) {
-    const home = dir(rec.home, HOME_PLACEHOLDERS);
-    if (!home) return undefined;
-    r.home = home;
+    const recorded = rec.ancestors.map((a) => dir(a, ANCESTOR_PLACEHOLDERS));
+    if (!recorded.every((a): a is ResidueDir => a !== undefined)) return undefined;
+    const before = new Map(recorded.map((a) => [a.dir, a.before]));
+    r.ancestors = residueDirs(r.cwd, r.home?.dir).flatMap((d) => {
+      const b = before.get(d);
+      return b !== undefined && isRealDir(d) ? [{ dir: d, before: b }] : [];
+    });
   }
   return r;
 }
@@ -373,9 +489,13 @@ function exists(p: string): boolean {
   }
 }
 
-/** Whether `gitDir` has a `HEAD` (a repo, or what may be one): never removed. */
-function hasHead(gitDir: string): boolean {
-  return exists(join(gitDir, 'HEAD'));
+/** `p` after symlinks, or as it is (absolute) when that can't be told. */
+function realOr(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
 }
 
 /** Whether `dir` is a real directory, not a symlink, and no symlink leads to it. */
@@ -455,7 +575,9 @@ export function placeholderSnapshot(
  * that someone writes in its place meanwhile (git renaming a new `~/.gitconfig` over it, say) is
  * never removed: it is linked back, or, if the name was taken again meanwhile, kept beside it as
  * `<name>.tacet-kept-<random>`. A directory is removed only while empty (`rmdir` refuses
- * otherwise). Anything that existed before, has content, or is a link is kept, and
+ * otherwise). An entry that is a mount point in a live process's mount namespace (`mounted`, see
+ * `removeSandboxResidue`) is kept and its path pushed onto `skipped`, if given (#391). Anything
+ * that existed before, has content, or is a link is kept, and
  * nothing behind a symlinked parent is touched, so a Worker's own file is never removed unless it
  * is empty and has one of these names (an empty `.env` it wrote is removed too). For a session
  * that never closed (a crash), the Mini-conductor calls it at its next start with the paths the
@@ -466,6 +588,8 @@ export function removeSandboxPlaceholders(
   cwd: string,
   before: ReadonlySet<string>,
   list: readonly string[] = CHECKOUT_RESIDUE,
+  mounted: MountCheck = liveMountCheck(),
+  skipped?: string[],
 ): string[] {
   const removed: string[] = [];
   for (const p of list) {
@@ -476,10 +600,16 @@ export function removeSandboxPlaceholders(
     if (!parentsAreDirs(cwd, p)) continue;
     try {
       const st = lstatSync(full);
-      if (st.isFile() && st.size === 0) {
+      const file = st.isFile() && st.size === 0;
+      if (!file && !(st.isDirectory() && readdirSync(full).length === 0)) continue;
+      // Held by bubblewrap for a command still running: removing it would lift its protection.
+      if (mounted(full)) {
+        skipped?.push(p);
+        continue;
+      }
+      if (file) {
         if (!removeEmptyFile(full)) continue;
-      } else if (st.isDirectory() && readdirSync(full).length === 0) rmdirSync(full);
-      else continue;
+      } else rmdirSync(full);
       removed.push(p);
     } catch {
       // Gone already, or not removable: left as it is.

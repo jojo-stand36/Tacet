@@ -323,6 +323,19 @@ export class ClaudeSdkAdapter implements AgentAdapter {
     // The sandbox makes its cwd a write root and leaves placeholders there: never a shared dir.
     if (scrub) refuseSharedCwd(opts.cwd, base, routed.HOME);
     const env = scrub ? { ...withSubprocessScrub(routed), ...SANDBOX_ENV } : routed;
+    if (!this.#swept) {
+      // Once per adapter, which lives as long as its Mini-conductor: files a crashed one left.
+      // Before this session's snapshot, so what the sweep removes is not taken for the user's.
+      this.#swept = true;
+      // Cleanup never stands in the way of a session.
+      try {
+        const removed = sweepStaleMcpConfigs(this.#opts.mcpConfigDir);
+        this.#opts.onSweep?.(removed);
+      } catch {
+        // Tried again by the next Mini-conductor that starts.
+      }
+      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME);
+    }
     // The sandbox the scrub turns on leaves empty placeholders in the checkout and the HOME it
     // runs with, and mount points there and above when Claude Code dies mid-command; removed at
     // close, or by the sweep when the host died (#263, #391).
@@ -404,18 +417,6 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       if (madeConfigDir && configDir) rmSync(configDir, { recursive: true, force: true });
     };
 
-    if (!this.#swept) {
-      // Once per adapter, which lives as long as its Mini-conductor: files a crashed one left.
-      this.#swept = true;
-      // Cleanup never stands in the way of a session.
-      try {
-        const removed = sweepStaleMcpConfigs(this.#opts.mcpConfigDir);
-        this.#opts.onSweep?.(removed);
-      } catch {
-        // Tried again by the next Mini-conductor that starts.
-      }
-      sweepClaudeTmpdirs(this.#opts.tmpRoot);
-    }
     if (scrub) {
       // Claude Code's own temp files and the sandbox's placeholders in a dir of this session's,
       // not the shared temp dir (#326).
@@ -683,8 +684,10 @@ export class ClaudeSdkAdapter implements AgentAdapter {
         // Reaping is best effort; the rest of close() still runs.
       }
       if (s.mcpConfigPath) removeMcpConfig(s.mcpConfigPath);
-      if (s.placeholders) removeSandboxResidue(s.placeholders);
-      if (s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+      // A command Claude Code left running still holds some as mount points: they, the private
+      // temp dir and its record (which names them) stay, for the sweep once this host is gone.
+      const held = s.placeholders ? removeSandboxResidue(s.placeholders).skipped.length > 0 : false;
+      if (s.tmpDir && !held) releaseClaudeTmpdir(s.tmpDir);
       this.#setState(s, 'done');
       s.events.end();
       this.#sessions.delete(h.id);
