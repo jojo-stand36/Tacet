@@ -85,6 +85,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **Mini-conductor MCP server (escalate, report_progress, request_handoff, record_decision…)** — `feature` `P0` `either`
 - [ ] **Mini-conductor daemon: task queue, planner, worker pool** — `feature` `P0` `either`
 - [ ] **Mini-conductor: build Worker adapters from the effective config at startup** — `feature` `P1` `either`
+- [ ] **Narrow Claude's sandbox write roots before a Claude Worker gets Bash** — `feature` `P2` `claude + human`
 - [ ] **PTY Claude Workers on Linux: let Claude's sandbox reach only the local hook endpoint** — `feature` `P2` `claude`
 - [ ] **PTY Workers: stop Claude Code cloning the official plugin marketplace at session start** — `feature` `P2` `claude`
 - [ ] **PTY adapter credits an interrupted turn's reply to the next turn** — `feature` `P1` `claude`
