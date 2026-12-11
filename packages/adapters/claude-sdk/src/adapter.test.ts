@@ -721,23 +721,15 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           // TMPDIR (and the network proxy's sockets) stay in a private dir in the temp root; the
           // sandbox's temp dir, which commands write, goes in HOME, which the read block hides.
           expect(env.TMPDIR).toMatch(new RegExp(`^${short}/tacet-c-[A-Za-z0-9]{6}$`));
-          // But a HOME in a scrub root other than /home (the temp dir, here as almost anywhere)
-          // gets no dir: one there would keep that root writable. The sandbox's temp dir stays
-          // in the temp root, which is left writable, and that is said (#393).
+          // Also in a HOME in a scrub root other than /home (the temp dir, here as almost
+          // anywhere): that root is kept, since bubblewrap makes mount points in HOME (#398).
           const homeRoot = SCRUB_WRITE_ROOTS.find(
             (r) => existsSync(r) && `${home}/`.startsWith(`${realpathSync(r)}/`),
           );
           const inHome = env.CLAUDE_CODE_TMPDIR as string;
-          if (homeRoot) {
-            expect(inHome).toBe(env.TMPDIR);
-            expect(warnings).toContainEqual(
-              expect.stringMatching(/^HOME .* stays writable instead/),
-            );
-          } else {
-            expect(inHome).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
-            expect(statSync(inHome).mode & 0o777).toBe(0o700);
-            expect(existsSync(`${inHome}.owner`)).toBe(true);
-          }
+          expect(inHome).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
+          expect(statSync(inHome).mode & 0o777).toBe(0o700);
+          expect(existsSync(`${inHome}.owner`)).toBe(true);
           const settings = opts.settings as {
             permissions: Record<string, unknown>;
             sandbox: { filesystem: { allowRead: string[]; denyWrite: string[] } };
@@ -750,8 +742,12 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           // The checkout is under the temp dir here: that root stays writable, and is named.
           if (realpathSync(tmpdir()).startsWith('/tmp/') || realpathSync(tmpdir()) === '/tmp') {
             expect(settings.sandbox.filesystem.denyWrite).not.toContain('/tmp');
-            expect(warnings.filter((w) => !w.startsWith('HOME '))).toEqual([
-              expect.stringMatching(/can still write anywhere in \/tmp: it holds the checkout/),
+            expect(warnings).toEqual([
+              expect.stringMatching(
+                homeRoot === '/tmp'
+                  ? /can still write anywhere in \/tmp: it holds HOME/
+                  : /can still write anywhere in \/tmp: it holds the checkout/,
+              ),
             ]);
           }
           if (existsSync('/var')) expect(settings.sandbox.filesystem.denyWrite).toContain('/var');

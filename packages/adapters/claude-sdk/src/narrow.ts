@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { SandboxResidue } from './placeholders.js';
@@ -20,16 +20,30 @@ import { makeClaudeTmpdir, releaseClaudeTmpdir } from './private-tmp.js';
  *   Glob) refuse paths outside the working directories.
  * - `sandbox.filesystem.denyWrite` of the other scrub roots (`/tmp`, `/var`, `/opt`, `/mnt`,
  *   `/root`, `/run`), which the read block leaves writable. A deny that covers a write root makes
- *   the whole root read-only, so a root that holds the checkout, the repo's git dirs or the
+ *   the whole root read-only, so a root that holds HOME, the checkout, the repo's git dirs or the
  *   sandbox's temp dir is left out (and named in a warning): that temp dir is therefore made in
- *   HOME, not in `/tmp` (`sessionSandbox`).
+ *   HOME, not in `/tmp` (`sessionSandbox`). HOME because the sandbox makes mount points for HOME's
+ *   missing dotfiles, which bubblewrap can't make in a read-only HOME: with `HOME=/root` denied,
+ *   every command failed live ("bwrap: Can't create file at /root/.bash_login: Read-only file
+ *   system", #398).
  *
  * `sandbox.filesystem.allowRead` re-opens, read-only, the toolchains on the Worker's `PATH` that
  * the read block hides (`toolchainReads`).
+ *
+ * `/home` is the one root the read block does not close: Claude Code binds a write root that is a
+ * read-denied dir back whole, so the user's files under `/home` outside HOME stay writable. A deny
+ * of `/home` itself would make HOME's write roots read-only too: Claude Code 2.1.319 applies every
+ * `denyWrite` as a `--ro-bind` after the write roots' `--bind`s, with no allow within a write deny
+ * ("Write deny X covers allowed write path Y; Y will be read-only"). So `/home` is denied entry by
+ * entry instead, keeping only the way to HOME and to the paths the session writes (`homeDenies`,
+ * #398, owner decision 2026-12-11).
  */
 
 /** The scrub's write roots other than `/home`, which the read block covers (#390). */
 export const SCRUB_WRITE_ROOTS = ['/tmp', '/var', '/opt', '/mnt', '/root', '/run'] as const;
+
+/** The scrub's write root that holds the users' homes, denied entry by entry (#398). */
+export const HOME_ROOT = '/home';
 
 /**
  * The roots Claude Code 2.1.319's read block hides from sandboxed commands, besides HOME (its
@@ -54,14 +68,16 @@ export interface NarrowedSandbox {
   kept: { root: string; holds: string }[];
   /** `PATH` toolchain dirs not re-opened because they hold a needed path: for a warning. */
   dropped: { path: string; holds: string }[];
+  /** Dirs under `/home` that could not be listed, so stay writable: for a warning (#398). */
+  unlisted?: string[];
 }
 
 /**
  * The narrowing for one session: `cwd` its checkout, `home` the HOME it runs with, `claudeTmp`
  * the dir Claude Code keeps its temp files in (the session's private temp dir, or the shared temp
  * dir when none could be made), `path` the Worker's `PATH`, and `env` for `CARGO_HOME` and
- * `RUSTUP_HOME`. `roots` is for tests (default `SCRUB_WRITE_ROOTS`). Linux only: undefined
- * elsewhere (macOS is unverified, #390).
+ * `RUSTUP_HOME`. `roots` and `homeRoot` are for tests (default `SCRUB_WRITE_ROOTS` and `/home`).
+ * Linux only: undefined elsewhere (macOS is unverified, #390).
  */
 export function narrowedSandbox(opts: {
   cwd: string;
@@ -71,6 +87,7 @@ export function narrowedSandbox(opts: {
   env?: Readonly<Record<string, string | undefined>>;
   platform?: NodeJS.Platform;
   roots?: readonly string[];
+  homeRoot?: string;
 }): NarrowedSandbox | undefined {
   if ((opts.platform ?? process.platform) !== 'linux') return undefined;
   const cwd = real(opts.cwd);
@@ -79,16 +96,25 @@ export function narrowedSandbox(opts: {
     { at: real(opts.claudeTmp), holds: "the sandbox's temp dir" },
     ...gitDirs(cwd).map((at) => ({ at, holds: "the repo's git dir" })),
   ];
+  // HOME too, for the roots alone: the sandbox makes mount points for HOME's missing dotfiles,
+  // which bubblewrap can't make in a read-only HOME, so every command would fail (#398).
+  const homeAt = opts.home !== undefined && isAbsolute(opts.home) ? real(opts.home) : undefined;
+  const writes: NeededPath[] = [...(homeAt ? [{ at: homeAt, holds: 'HOME' }] : []), ...needed];
   const denyWrite: string[] = [];
   const kept: NarrowedSandbox['kept'] = [];
   for (const root of opts.roots ?? SCRUB_WRITE_ROOTS) {
     // A deny path that does not exist would become a mount point on the host.
     if (!isDir(root)) continue;
     const spellings = [...new Set([root, real(root)])];
-    const holder = needed.find((n) => spellings.some((s) => within(n.at, s)));
+    const holder = writes.find((n) => spellings.some((s) => within(n.at, s)));
     if (holder) kept.push({ root, holds: holder.holds });
     else denyWrite.push(...spellings);
   }
+  const home = homeDenies({
+    root: opts.homeRoot ?? HOME_ROOT,
+    keep: writes.map((n) => n.at),
+  });
+  for (const d of home.deny) if (!denyWrite.includes(d)) denyWrite.push(d);
   const reads = toolchainReads({
     cwd,
     home: opts.home,
@@ -103,7 +129,67 @@ export function narrowedSandbox(opts: {
     },
     kept,
     dropped: reads.dropped,
+    ...(home.unlisted.length > 0 ? { unlisted: home.unlisted } : {}),
   };
+}
+
+/**
+ * The `denyWrite` entries that close `root` (`/home`) to a session's sandboxed commands, but for
+ * the paths in `keep` (real paths: HOME, the checkout, the repo's git dirs, the sandbox's temp
+ * dir), #398. No kept path under `root`: `root` itself (both spellings through a link), so entries
+ * made later are covered too. Otherwise each entry of `root` that is a kept path or lies in one is
+ * left alone, one that holds a kept path is entered and judged the same way, and every other
+ * directory or regular file is denied (as `<real root>/…`, and as `<root>/…` when the two differ):
+ * so HOME's siblings, other users' homes and the user's own dirs outside HOME. Left out:
+ *
+ * - a symlink: a write through it lands on its target, which is judged where it lies;
+ * - anything else (a socket, a fifo), which Claude Code would bind and which holds no content;
+ * - an entry made after the session starts, in `root` or in a dir entered, where file modes let
+ *   the user make one (`/home` itself is usually root's, 0755);
+ * - a dir that can't be listed, returned in `unlisted` for a warning.
+ *
+ * A deny path that does not exist would become a mount point on the host, so only entries seen to
+ * exist are listed (one removed meanwhile gets an empty placeholder while each command runs, where
+ * file modes let the sandbox make one, which Claude Code removes after the command).
+ */
+export function homeDenies(opts: { root: string; keep: readonly string[] }): {
+  deny: string[];
+  unlisted: string[];
+} {
+  const deny: string[] = [];
+  const unlisted: string[] = [];
+  if (!isDir(opts.root)) return { deny, unlisted };
+  const at = real(opts.root);
+  const keep = opts.keep.map(real);
+  const spell = (p: string): string[] =>
+    at === resolve(opts.root) ? [p] : [p, join(resolve(opts.root), relative(at, p))];
+  // A kept path at or above the root (HOME is `/home`, or `/`): nothing to deny.
+  if (keep.some((k) => within(at, k))) return { deny, unlisted };
+  if (!keep.some((k) => within(k, at))) return { deny: spell(at), unlisted };
+  const walk = (dir: string): void => {
+    let names: string[];
+    try {
+      names = readdirSync(dir).sort();
+    } catch {
+      unlisted.push(dir);
+      return;
+    }
+    for (const name of names) {
+      const p = join(dir, name);
+      if (keep.some((k) => within(p, k))) continue;
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(p);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory() && keep.some((k) => within(k, p))) walk(p);
+      else if (st.isDirectory() || st.isFile()) deny.push(...spell(p));
+    }
+  };
+  walk(at);
+  return { deny, unlisted };
 }
 
 /**
@@ -291,12 +377,12 @@ export interface SessionSandbox {
  * stays in the temp dir because Claude Code puts its network proxy's sockets in `os.tmpdir()`,
  * which commands must reach and the read block hides in HOME (seen live on 2.1.319). When the
  * dir in HOME can't be made or is too long, the sandbox's temp dir stays under the temp dir and
- * that root stays writable, with a warning. So too when HOME (by its real path) lies in a scrub
- * write root other than `/home` (`/root`, a HOME under `/var`): a dir there would keep that whole
- * root writable instead, and HOME may hold the user's other repos, so the temp root is the one
- * left writable. `env` is the session's environment so far (`PATH`, `TMPDIR`). The first dir made
- * carries `residue` in its owner record, for the crash sweep (#391). `roots` is for tests (default
- * `SCRUB_WRITE_ROOTS`). If anything throws after a dir is made, the dirs are released first.
+ * that root stays writable, with a warning. A HOME (by its real path) in a scrub write root other
+ * than `/home` (`/root`, a HOME under `/var`) keeps that whole root writable anyway (bubblewrap
+ * makes mount points in HOME, #398), so the dir is made there too and the temp root is denied.
+ * `env` is the session's environment so far (`PATH`, `TMPDIR`). The first dir made
+ * carries `residue` in its owner record, for the crash sweep (#391). `roots` and `homeRoot` are for
+ * tests (default `SCRUB_WRITE_ROOTS` and `/home`). If anything throws after a dir is made, the dirs are released first.
  */
 export function sessionSandbox(opts: {
   bash: boolean;
@@ -307,6 +393,7 @@ export function sessionSandbox(opts: {
   residue?: SandboxResidue | undefined;
   platform?: NodeJS.Platform;
   roots?: readonly string[];
+  homeRoot?: string;
 }): SessionSandbox {
   const platform = opts.platform ?? process.platform;
   const roots = opts.roots ?? SCRUB_WRITE_ROOTS;
@@ -321,15 +408,7 @@ export function sessionSandbox(opts: {
       let inHome: { dir?: string; warning?: string } = {
         warning: 'the session has no HOME for a private Claude temp dir (#393)',
       };
-      const homeRoot =
-        at === undefined
-          ? undefined
-          : roots.find((r) => [r, real(r)].some((s) => within(real(at), s)));
-      if (homeRoot !== undefined) {
-        inHome = {
-          warning: `HOME ${at} is in ${homeRoot}, which a private Claude temp dir in HOME would keep writable: the sandbox's temp dir stays in the temp dir, which stays writable instead (#393)`,
-        };
-      } else if (at !== undefined) {
+      if (at !== undefined) {
         try {
           inHome = makeClaudeTmpdir(at, platform, tmpDir ? undefined : opts.residue, true);
         } catch (err) {
@@ -361,11 +440,17 @@ export function sessionSandbox(opts: {
       env: opts.env,
       platform,
       roots,
+      ...(opts.homeRoot !== undefined ? { homeRoot: opts.homeRoot } : {}),
     });
     if (!narrowed) return out;
     for (const k of narrowed.kept) {
       warnings.push(
         `this session's sandboxed commands can still write anywhere in ${k.root}: it holds ${k.holds}, which a write deny would make read-only (#393)`,
+      );
+    }
+    for (const d of narrowed.unlisted ?? []) {
+      warnings.push(
+        `this session's sandboxed commands can still write in ${d}: it can't be listed, so its entries can't be denied one by one (#398)`,
       );
     }
     for (const d of narrowed.dropped) {
