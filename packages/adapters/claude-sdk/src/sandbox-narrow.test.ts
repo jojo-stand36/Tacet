@@ -400,9 +400,19 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
     expect(code('git commit')).toBe('0');
     expect(git(cwd, 'log', '-1', '--format=%s').trim()).toBe('probe');
     // The proxy answers through its sockets: it asks for a host outside the allowed domains (the
-    // adapter turns that into an approval, refused above) and refuses the request.
-    expect(asks).toEqual(['SandboxNetworkAccess']);
-    expect(viaProxy).toContain('refused=403');
+    // adapter turns that into an approval, refused above) and refuses the request. Turning on
+    // Claude Code's network sandbox also applies its seccomp filter in a nested user namespace;
+    // where the host restricts those (GitHub's Ubuntu runners: "apply-seccomp: write
+    // /proc/self/setgroups (nested userns is capability-restricted ...)"), the proxy session
+    // cannot run any command, with or without the narrowing, so only that part is skipped.
+    if (/apply-seccomp: .*nested userns is capability-restricted/.test(viaProxy)) {
+      process.stderr.write(
+        "sandbox-narrow.test.ts: proxy check skipped: Claude Code's network sandbox cannot apply its seccomp filter here (nested user namespaces are restricted)\n",
+      );
+    } else {
+      expect(asks).toEqual(['SandboxNetworkAccess']);
+      expect(viaProxy).toContain('refused=403');
+    }
     // Nothing left in the temp root: dir and record gone at close.
     expect(mine()).toEqual([]);
     expect(warnings).toEqual([]);
