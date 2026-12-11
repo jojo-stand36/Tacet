@@ -1135,6 +1135,18 @@
       "body": "Follow-up from #254 (PR #264). **Depends on #264.**\n\nAt start, `MiniConductor.start()` runs `#removeCrashPlaceholders()`, which cleans up what crashed Claude sessions left in their checkouts before any session resumes there. A failure in that step only goes to the in-memory `MiniConductor.errors` list. `tacet run`, `tacet status` and `tacet logs` never print that list, so the failure is silent. #254 fixed the same gap for the reconcile, landed-sweep, idle-gc and unpin steps by recording `maintenance.problem` events.\n\n### Tasks\n- [ ] Report `#removeCrashPlaceholders` failures through `#problem(...)`. Either add a new `op` value (the `MaintenanceOp` open enum takes additions without a breaking change, ADR-003 §2) or use `reconcile`. Include the `workspaceId` when the failure concerns one checkout.\n- [ ] Test: a placeholder that cannot be removed is recorded once as `maintenance.problem` and shown by `tacet run` and `tacet status`.\n- [ ] Docs: ARCHITECTURE §2.4 (the list of recorded upkeep failures), and the `maintenance.*` ADR-003 addendum if a new `op` is added.\n\n### Acceptance criteria\n- A crash-placeholder cleanup failure at start is recorded once as a `maintenance.problem` and shown by `tacet run` (test).\n\n_See #254 and #264._"
     },
     {
+      "title": "Remove the empty git config.lock Claude's sandbox leaves when it dies mid-command",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:security",
+        "priority:p2",
+        "agent:claude"
+      ],
+      "body": "Found while building #391. When Claude Code dies while a sandboxed command runs, it leaves an empty, read-only (0444) `config.lock` in the main repo's `.git`. Until it is removed, every `git config` write to that repo fails with \"could not lock config file\". Tacet does not remove it today, because a live git process's own lock has the same name.\n\n### Tasks\n- [ ] Decide how to tell the sandbox's leftover from a live git lock: missing in the session's start-of-session snapshot, 0 bytes, mode 0444 (git creates its own lock writable), and no live process holding it as a mount point (the #391 mountinfo check)\n- [ ] Remove it at close and in the private temp dir sweep by that rule\n- [ ] Update ARCHITECTURE §6 and the capability matrix row \"Sandbox temp dir and placeholders (#326)\"\n\n### Acceptance criteria\n- After Claude Code is SIGKILLed mid-command in a linked worktree, `git config` writes to the main repo work again once the session has closed or been swept (live test, skipped without bubblewrap and socat)\n- A `config.lock` that git itself holds (non-empty, or writable, or present at session start) is never removed (unit test)\n\n_See docs/ARCHITECTURE.md and docs/RESEARCH.md for context._"
+    },
+    {
       "title": "Remove the sandbox mount points Claude Code leaves when it dies mid-command",
       "milestone": "M1 · Mini-conductor MVP",
       "labels": [

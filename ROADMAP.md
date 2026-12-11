@@ -100,6 +100,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **ReDoS: quadratic fence-stripping regex on reviewer and planner replies** — `feature` `P1` `claude`
 - [ ] **Record Mini-conductor maintenance failures as events, and stop re-checking kept checkouts** — `feature` `P2` `claude`
 - [ ] **Record crash-placeholder cleanup failures as maintenance problems** — `chore` `P3` `claude`
+- [ ] **Remove the empty git config.lock Claude's sandbox leaves when it dies mid-command** — `feature` `P2` `claude`
 - [ ] **Remove the sandbox mount points Claude Code leaves when it dies mid-command** — `feature` `P2` `claude`
 - [ ] **Remove worktrees automatically once their task's work is merged (setting)** — `feature` `P2` `claude`
 - [ ] **Resolve keychain secret references in config** — `feature` `P2` `claude`
