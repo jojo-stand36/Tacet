@@ -908,6 +908,11 @@ export function residueDirs(cwd: string, home: string | undefined): string[] {
  * dir's common dir (`commondir`: the repo's shared `.git`, wherever it is: a main checkout's, a
  * bare repo, a separate git dir); where `.git` is a link, where it points. Empty for a plain `.git`
  * dir (inside the checkout) or anything unreadable. Also the narrowing's (#393).
+ *
+ * `cwd` must be the checkout's root, as Tacet's sessions are (a Worker's worktree, a repo's top
+ * directory): only `<cwd>/.git` is read. From a subdirectory none is found, so a git dir outside
+ * that subdirectory is not a path the session writes, and the narrowing may deny it (a commit then
+ * fails with "Read-only file system") or a toolchain re-open may cover it.
  */
 export function gitDirs(cwd: string): string[] {
   const file = join(cwd, '.git');

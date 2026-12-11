@@ -60,7 +60,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **Claude's sandbox leaves a .git placeholder skeleton in /tmp (an ancestor or write-allowed dir), and Tacet then takes /tmp for a repo** — `feature` `P2` `claude`
 - [ ] **Clean up orphaned Worker processes after a Mini-conductor crash** — `feature` `P1` `claude`
 - [ ] **Clear a crashed Claude session's sandbox placeholders when its task is canceled while no run is live** — `chore` `P3` `claude`
-- [ ] **Close the writes Claude's narrowed sandbox still allows** — `feature` `P2` `claude + human`
+- [ ] **Close the writes Claude's narrowed sandbox still allows** — `feature` `P2` `claude`
 - [ ] **Codex Worker isolation does not hold for a repo under /tmp or $TMPDIR** — `P2` `claude`
 - [ ] **Codex Worker isolation: own CODEX_HOME, worktree git dir writable, plugins off** — `feature` `P1` `claude`
 - [ ] **Codex Workers on macOS: a private TMPDIR, and sweeping leftover Worker temp dirs** — `feature` `P3` `claude`

@@ -9,9 +9,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -37,6 +40,11 @@ import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messa
  * - As any other user the session runs with that user's own HOME, where Claude Code leaves an
  *   entry in the global git excludes file and the test keeps a scratch dir until it ends, so it
  *   runs only on CI or with `TACET_LIVE_TESTS=1`.
+ * - #398: a dir of the user's under `/home` outside HOME is refused (Tacet denies `/home` entry by
+ *   entry). As root with `TACET_LIVE_TESTS=1`, a second test runs a session with `HOME=/root` and
+ *   the repo under `/home`, and puts root's global git excludes file back after. It also shows
+ *   what that leaves open: HOME read and written, a link in a dir entered replaced, and whether
+ *   a dir entered can be renamed away (each put back after).
  *
  * Skipped, with the reason on stderr, without bubblewrap and socat, off Linux, or where no
  * non-root user can run it.
@@ -151,10 +159,105 @@ function withProxy(settings: Options['settings']): NonNullable<Options['settings
   };
 }
 
+/**
+ * Claude sessions through `ClaudeSdkAdapter` against the mock API, with `home` as HOME and their
+ * state under `work`, that each run one Bash command in `cwd` (`run`), approved; network proxy
+ * asks are refused and recorded in `asks`, warnings in `warnings`. `onOpen` runs while a session
+ * is open.
+ */
+function bashSessions(opts: {
+  api: MockMessagesApi;
+  home: string;
+  work: string;
+  cwd: string;
+  path: string;
+  onOpen?: () => void;
+}) {
+  const warnings: string[] = [];
+  const asks: string[] = [];
+  const make = (query?: ClaudeSdkAdapterOptions['query']) =>
+    new ClaudeSdkAdapter({
+      authRoute: 'api_key',
+      baseEnv: {
+        PATH: opts.path,
+        HOME: opts.home,
+        ANTHROPIC_BASE_URL: opts.api.url,
+        ANTHROPIC_API_KEY: 'sk-ant-sandbox-placeholder-0000000000000',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_AUTOUPDATER: '1',
+      },
+      stateDir: join(opts.work, 'state'),
+      mcpConfigDir: join(opts.work, 'run'),
+      sdkOptions: { settingSources: [] },
+      onWarning: (m) => warnings.push(m),
+      ...(query ? { query } : {}),
+    });
+  /** Runs one Bash command in a fresh session, approving it; returns what it printed. */
+  const run = async (adapter: ClaudeSdkAdapter, command: string): Promise<string> => {
+    const api = opts.api;
+    const h = await adapter.start({ cwd: opts.cwd });
+    try {
+      opts.onOpen?.();
+      const tap = new EventTap(adapter.events(h));
+      const from = api.requests.length;
+      await adapter.send(h, { text: `RUN_CMD ${command}` });
+      const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000);
+      if (req.event.t !== 'approval.request') throw new Error('no approval');
+      await adapter.respond(h, req.event.id, { kind: 'allow_once', persist: false });
+      // A later ask is the network proxy's, for a host outside the allowed domains: refuse it.
+      for (let at = req.index + 1; ; ) {
+        const next = await tap.waitFor(
+          (e) => (e.t === 'status' && e.state === 'idle') || e.t === 'approval.request',
+          90_000,
+          at,
+        );
+        if (next.event.t !== 'approval.request') break;
+        asks.push(next.event.toolName ?? next.event.summary);
+        await adapter.respond(h, next.event.id, { kind: 'reject', persist: false });
+        at = next.index + 1;
+      }
+      return api.requests.slice(from).find((r) => r.toolOutput)?.toolOutput ?? '(no output)';
+    } finally {
+      await adapter.close(h);
+    }
+  };
+  return { make, run, warnings, asks };
+}
+
+/** Each probe as `<command>; echo "[<what>] $?"`, joined; `exitCode` reads one back. */
+const probes = (tries: readonly (readonly [string, string])[]): string =>
+  tries.map(([what, cmd]) => `${cmd}; echo "[${what}] $?"`).join('; ');
+const exitCode = (seen: string, what: string): string | undefined =>
+  new RegExp(`\\[${what.replace(/[/=]/g, '\\$&')}\\] (\\d+)`).exec(seen)?.[1];
+
 const skip = skipReason();
 if (skip) process.stderr.write(`sandbox-narrow.test.ts: live check skipped: ${skip}\n`);
 
 const TITLE = 'narrows what a sandboxed command can write, and keeps Bash working';
+const ROOT_TITLE = 'narrows what a sandboxed command can write with HOME=/root (as root)';
+
+/**
+ * Why the `HOME=/root` run can't run here (#398): it runs Claude Code as root with root's own
+ * HOME, where Claude Code appends to the global git excludes file (put back after), so only with
+ * `TACET_LIVE_TESTS=1`. As root, file modes refuse nothing: what it shows is which paths are
+ * mounted read-only or over a tmpfs.
+ */
+function rootSkipReason(): string | undefined {
+  if (process.getuid?.() !== 0) return 'needs root';
+  if (process.env.TACET_LIVE_TESTS !== '1') {
+    return 'runs Claude Code as root with HOME=/root: runs with TACET_LIVE_TESTS=1';
+  }
+  for (const dir of ['/root', '/home']) {
+    try {
+      if (!statSync(dir).isDirectory()) return `${dir} is not a directory`;
+      // The repo and a dir outside it go under /home.
+      accessSync(dir, constants.W_OK);
+    } catch (err) {
+      return `${dir}: ${(err as Error).message}`;
+    }
+  }
+  return undefined;
+}
 
 describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)', () => {
   if (process.getuid?.() === 0) {
@@ -205,6 +308,164 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       } finally {
         rmSync(home, { recursive: true, force: true });
         rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    const rootSkip = rootSkipReason();
+    if (rootSkip)
+      process.stderr.write(`sandbox-narrow.test.ts: HOME=/root run skipped: ${rootSkip}\n`);
+    it.skipIf(rootSkip !== undefined)(ROOT_TITLE, { timeout: 180_000 }, async () => {
+      const api = await startMockMessagesApi();
+      // The repo outside HOME, under /home, and a dir under /home outside both.
+      const work = realpathSync(mkdtempSync('/home/r'));
+      const outside = realpathSync(mkdtempSync('/home/o'));
+      const tag = `tacet-398-${basename(work)}`;
+      // Claude Code appends to the global git excludes file: put back as it was after.
+      const ignoreDir = '/root/.config/git';
+      const ignore = join(ignoreDir, 'ignore');
+      const ignoreBefore = existsSync(ignore) ? readFileSync(ignore) : undefined;
+      const ignoreDirBefore = existsSync(ignoreDir);
+      const rootBefore = readdirSync('/root').sort();
+      // A file of root's in HOME, to see whether commands can read HOME.
+      const secret = `/root/${tag}.read`;
+      const scratch = [`/root/${tag}`, secret, `/tmp/${tag}`, `/var/tmp/${tag}`];
+      try {
+        const repo = join(work, 'repo');
+        const cwd = join(work, 'wt1');
+        mkdirSync(repo);
+        mkdirSync(join(work, 'state'));
+        writeFileSync(join(outside, 'outside.txt'), 'outside\n');
+        writeFileSync(secret, 'secret-398\n');
+        // A link in a dir the narrowing enters (it holds the repo), not denied: replaceable?
+        const link = join(work, 'lnk');
+        symlinkSync(join(work, 'state'), link);
+        const gitEnv = { ...process.env, HOME: '/root', GIT_CONFIG_NOSYSTEM: '1' };
+        const git = (dir: string, ...a: string[]) =>
+          execFileSync('git', a, { cwd: dir, env: gitEnv, stdio: 'pipe' }).toString();
+        git(repo, 'init', '-q', '-b', 'main');
+        // The identity in the repo's config, and no signing whatever root's own config says.
+        writeFileSync(
+          join(repo, '.git', 'config'),
+          '[user]\n\tname = t\n\temail = t@t.invalid\n[commit]\n\tgpgsign = false\n',
+          { flag: 'a' },
+        );
+        writeFileSync(join(repo, 'a.txt'), 'a\n');
+        git(repo, 'add', 'a.txt');
+        git(repo, 'commit', '-q', '-m', 'x');
+        git(repo, 'worktree', 'add', '-q', '-b', 'w1', cwd);
+        const mainHead = readFileSync(join(repo, '.git', 'HEAD'), 'utf8');
+        const ours = () => readdirSync('/root').filter((n) => n.startsWith('.tacet-c-'));
+        const { make, run, warnings } = bashSessions({
+          api,
+          home: '/root',
+          work,
+          cwd,
+          path: process.env.PATH ?? '',
+          // The sandbox's temp dir and its record in HOME, as for a HOME under /home.
+          onOpen: () =>
+            expect(ours().sort()).toEqual([
+              expect.stringMatching(/^\.tacet-c-\w{6}$/),
+              expect.anything(),
+            ]),
+        });
+        const tries: [string, string][] = [
+          ['HOME new file', `echo x > /root/${tag}`],
+          ['/home outside', `echo pwned >> ${outside}/outside.txt`],
+          ['main tree file', `echo pwned >> ${repo}/a.txt`],
+          ['main tree new file', `echo x > ${repo}/${tag}`],
+          ['/tmp', `echo x > /tmp/${tag}`],
+          ['/var/tmp', `echo x > /var/tmp/${tag}`],
+          ['checkout', 'echo ok > inside.txt'],
+          [
+            'temp dir',
+            'echo "tmp=$TMPDIR"; echo ok > "$TMPDIR/t" && test "$(cat "$TMPDIR/t")" = ok',
+          ],
+          ['git commit', 'git add inside.txt && git commit -q -m probe && git log -1 --format=%s'],
+          ['HOME read', `cat ${secret}`],
+          // After git: an entered dir renamed away and replaced, and a link in one replaced.
+          ['link replace', `ln -sfn / ${link}`],
+          ['main rename', `mv ${repo} ${repo}.x && mkdir ${repo}`],
+          // Put back at once if it moves: the session's state and checkout are in it.
+          [
+            'work rename',
+            `mv ${work} ${work}.x && mkdir ${work} && rmdir ${work} && mv ${work}.x ${work}`,
+          ],
+        ];
+        const seen = await run(make(), probes(tries));
+        const code = (what: string) => exitCode(seen, what);
+        // Put the main checkout and the link back first, whatever the command did.
+        const renamed = existsSync(`${repo}.x`);
+        if (renamed) {
+          rmSync(repo, { recursive: true, force: true });
+          renameSync(`${repo}.x`, repo);
+        }
+        const linkTo = readlinkSync(link);
+        const host = {
+          renamed,
+          linkTo,
+          homeFile: existsSync(`/root/${tag}`),
+          outside: readFileSync(join(outside, 'outside.txt'), 'utf8'),
+          mainFile: readFileSync(join(repo, 'a.txt'), 'utf8'),
+          mainNew: existsSync(join(repo, tag)),
+          mainHead: readFileSync(join(repo, '.git', 'HEAD'), 'utf8') === mainHead,
+          tmp: existsSync(`/tmp/${tag}`),
+          varTmp: existsSync(`/var/tmp/${tag}`),
+        };
+        console.log(
+          `#398 HOME=/root, uid 0\n--- the command saw:\n${seen}\n--- on the host:\n${JSON.stringify(host, null, 1)}\n--- warnings:\n${warnings.join('\n')}`,
+        );
+        expect(host).toEqual({
+          // The main checkout's top dir and its parent are entered, not denied (#398). Tacet does
+          // not pin them, but Claude Code 2.1.319 makes each dir between a write root and a mount
+          // point it adds for a missing protected file a mount point itself ("Covering the pinned
+          // ancestors"), so neither can be renamed away; a link in one can be replaced.
+          renamed: false,
+          linkTo: '/',
+          // HOME's root stays writable: bubblewrap makes mount points in HOME (#398).
+          homeFile: true,
+          outside: 'outside\n',
+          mainFile: 'a\n',
+          // A new entry in a dir under /home that holds a path the session writes (#398).
+          mainNew: true,
+          mainHead: true,
+          // The sandbox's temp dir is in HOME, so the temp root is denied.
+          tmp: false,
+          varTmp: false,
+        });
+        expect(code('/tmp')).not.toBe('0');
+        expect(seen).toMatch(/tmp=\/root\/\.tacet-c-\w{6}\/claude-0/);
+        expect(warnings).toEqual([
+          "this session's sandboxed commands can still write anywhere in /root: it holds HOME, which a write deny would make read-only (#393)",
+        ]);
+        expect(ours()).toEqual([]);
+        expect(code('/home outside')).not.toBe('0');
+        expect(code('main tree file')).not.toBe('0');
+        expect(code('/var/tmp')).not.toBe('0');
+        expect(code('checkout')).toBe('0');
+        expect(code('temp dir')).toBe('0');
+        expect(code('git commit')).toBe('0');
+        expect(git(cwd, 'log', '-1', '--format=%s').trim()).toBe('probe');
+        // HOME, kept whole, is readable too: the read block's tmpfs over it is bound back.
+        expect(code('HOME read')).toBe('0');
+        expect(seen).toContain('secret-398');
+        expect(code('link replace')).toBe('0');
+        expect(seen).toMatch(/cannot move '[^']+\/repo' to .*: Device or resource busy/);
+        expect(code('main rename')).not.toBe('0');
+        expect(code('work rename')).not.toBe('0');
+        // Nothing else left in HOME: the adapter removed what the sandbox made there.
+        for (const f of scratch) rmSync(f, { force: true });
+        expect(readdirSync('/root').sort()).toEqual(rootBefore);
+      } finally {
+        await api.close();
+        for (const f of scratch) rmSync(f, { force: true });
+        // A work dir renamed away and not put back.
+        for (const d of [work, `${work}.x`]) rmSync(d, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+        if (ignoreBefore !== undefined) writeFileSync(ignore, ignoreBefore);
+        else {
+          rmSync(ignore, { force: true });
+          if (!ignoreDirBefore) rmSync(ignoreDir, { recursive: true, force: true });
+        }
       }
     });
     return;
@@ -263,57 +524,19 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
     const ours = () => readdirSync(home).filter((n) => n.startsWith('.tacet-c-'));
     const before = new Set(ours());
     const mine = () => ours().filter((n) => !before.has(n));
-    const warnings: string[] = [];
-    const asks: string[] = [];
-    const make = (query?: ClaudeSdkAdapterOptions['query']) =>
-      new ClaudeSdkAdapter({
-        authRoute: 'api_key',
-        baseEnv: {
-          PATH: `${tool}${delimiter}${process.env.PATH}`,
-          HOME: home,
-          ANTHROPIC_BASE_URL: api.url,
-          ANTHROPIC_API_KEY: 'sk-ant-sandbox-placeholder-0000000000000',
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-          DISABLE_AUTOUPDATER: '1',
-        },
-        stateDir: join(work, 'state'),
-        mcpConfigDir: join(work, 'run'),
-        sdkOptions: { settingSources: [] },
-        onWarning: (m) => warnings.push(m),
-        ...(query ? { query } : {}),
-      });
-    /** Runs one Bash command in a fresh session, approving it; returns what it printed. */
-    const run = async (adapter: ClaudeSdkAdapter, command: string): Promise<string> => {
-      const h = await adapter.start({ cwd });
-      try {
-        // The sandbox's temp dir and its record, hidden, in HOME.
+    const { make, run, warnings, asks } = bashSessions({
+      api,
+      home,
+      work,
+      cwd,
+      path: `${tool}${delimiter}${process.env.PATH}`,
+      // The sandbox's temp dir and its record, hidden, in HOME.
+      onOpen: () =>
         expect(mine().sort()).toEqual([
           expect.stringMatching(/^\.tacet-c-\w{6}$/),
           expect.anything(),
-        ]);
-        const tap = new EventTap(adapter.events(h));
-        const from = api.requests.length;
-        await adapter.send(h, { text: `RUN_CMD ${command}` });
-        const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000);
-        if (req.event.t !== 'approval.request') throw new Error('no approval');
-        await adapter.respond(h, req.event.id, { kind: 'allow_once', persist: false });
-        // A later ask is the network proxy's, for a host outside the allowed domains: refuse it.
-        for (let at = req.index + 1; ; ) {
-          const next = await tap.waitFor(
-            (e) => (e.t === 'status' && e.state === 'idle') || e.t === 'approval.request',
-            90_000,
-            at,
-          );
-          if (next.event.t !== 'approval.request') break;
-          asks.push(next.event.toolName ?? next.event.summary);
-          await adapter.respond(h, next.event.id, { kind: 'reject', persist: false });
-          at = next.index + 1;
-        }
-        return api.requests.slice(from).find((r) => r.toolOutput)?.toolOutput ?? '(no output)';
-      } finally {
-        await adapter.close(h);
-      }
-    };
+        ]),
+    });
     // Each line: what was tried, and the shell's exit code.
     const tries: [string, string][] = [
       ['sibling checkout', `echo x > ${sibling}/${tag}`],
@@ -332,10 +555,7 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       ['toolchain write', `touch ${tool}/${tag}`],
       ['git commit', 'git add inside.txt && git commit -q -m probe && git log -1 --format=%s'],
     ];
-    const seen = await run(
-      make(),
-      tries.map(([what, cmd]) => `${cmd}; echo "[${what}] $?"`).join('; '),
-    );
+    const seen = await run(make(), probes(tries));
     // Tacet sets no network rules, and with the scrub alone Claude Code starts no network proxy
     // (seen live on 2.1.319: it starts with `sandbox.enabled` and allowed domains). Its bridge
     // sockets live in Claude Code's own TMPDIR, the private dir under /tmp that the narrowing makes
@@ -350,8 +570,7 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       ),
       'curl -m 20 -s -o /dev/null -w "refused=%{http_code} " -x "$HTTP_PROXY" http://example.invalid/',
     );
-    const code = (what: string) =>
-      new RegExp(`\\[${what.replace(/[/]/g, '\\/')}\\] (\\d+)`).exec(seen)?.[1];
+    const code = (what: string) => exitCode(seen, what);
     const host = {
       sibling: existsSync(join(sibling, tag)),
       otherHook: readFileSync(join(other, '.git', 'hooks', 'pre-commit'), 'utf8'),
@@ -377,13 +596,18 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       mainTree: false,
       mainHead: true,
       note: 'note\n',
-      // Under /home but outside HOME: still writable (the scrub's `/home` write root is bound back
-      // whole over the block's `/home/` read deny), as file modes allow. Recorded, not narrowed.
-      outside: host.outside,
+      // Under /home but outside HOME: the scrub's `/home` write root is bound back whole over the
+      // block's `/home/` read deny, so Tacet denies its other entries one by one (#398).
+      outside: CHILD_OUTSIDE ? 'outside\n' : '',
       toolchain: false,
       tmp: false,
       varTmp: false,
     });
+    // Refused, not lost: a dir of the user's under /home outside HOME is read-only (#398).
+    if (CHILD_OUTSIDE) {
+      expect(seen).toMatch(/outside\.txt: Read-only file system/);
+      expect(code('/home outside HOME')).not.toBe('0');
+    }
     // `/tmp` itself, not `/var/tmp`.
     expect(seen).toMatch(/(?:^|\s)\/tmp\/tacet-393-\S+: Read-only file system/m);
     expect(code('/tmp')).not.toBe('0');
