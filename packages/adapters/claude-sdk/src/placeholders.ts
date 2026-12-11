@@ -304,41 +304,110 @@ export function mountPoints(mountinfo: string): string[] {
 }
 
 /**
- * The `mountinfo` of every mount namespace a live process is in, once per namespace (by
- * `/proc/<pid>/ns/mnt`; a process whose namespace can't be read is read anyway). A process that
- * can't be read (gone, another user's) is left out. Throws only if `proc` can't be listed.
+ * How `liveMountinfo` reads `/proc` (#391): `node:fs` by default, a stand-in in tests. Each call
+ * throws as `node:fs` does, with the error's `code` (`ENOENT` for a process that is gone).
  */
-export function* liveMountinfo(proc = '/proc'): Generator<string> {
-  const names = readdirSync(proc);
-  const seen = new Set<string>();
-  for (const n of names) {
-    if (!/^\d+$/.test(n)) continue;
-    let ns: string | undefined;
+export interface ProcReader {
+  list(path: string): string[];
+  read(path: string): string;
+  link(path: string): string;
+}
+
+const NODE_PROC: ProcReader = {
+  list: (p) => readdirSync(p),
+  read: (p) => readFileSync(p, 'utf8'),
+  link: (p) => readlinkSync(p),
+};
+
+/** Whether `err` says the process or thread is gone. */
+function gone(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ESRCH';
+}
+
+/**
+ * The `mountinfo` of every mount namespace a live process is in (#391), once per namespace (by
+ * `ns/mnt`, read again after the `mountinfo` and counted only if unchanged, so a pid reused in
+ * between never stands for a namespace it did not read). A process whose own entry can't be read
+ * (`EINVAL` once its main thread has exited while other threads run) is read through its threads
+ * (`/proc/<pid>/task/<tid>`) until one reads; one that has vanished, or whose every thread is a
+ * zombie (it holds no mount namespace), is left out. Undefined, meaning unknown (every path counts
+ * as held), when a process that still exists can't be read through any thread, when no table was
+ * read at all, or when this process's own mount namespace was not among those read. Throws only
+ * if `proc` can't be listed.
+ */
+export function liveMountinfo(proc = '/proc', fs: ProcReader = NODE_PROC): string[] | undefined {
+  const nsOf = (dir: string): string | undefined => {
     try {
-      ns = readlinkSync(join(proc, n, 'ns', 'mnt'));
+      return fs.link(join(dir, 'ns', 'mnt'));
     } catch {
-      ns = undefined;
+      return undefined;
     }
-    if (ns !== undefined && seen.has(ns)) continue;
+  };
+  const own = nsOf(join(proc, 'self'));
+  if (own === undefined) return undefined;
+  const texts: string[] = [];
+  const seen = new Set<string>();
+  /** One process's or thread's table: read (or its namespace already was), gone, or not read. */
+  const readAt = (dir: string): 'read' | 'gone' | 'failed' => {
+    const ns = nsOf(dir);
+    if (ns !== undefined && seen.has(ns)) return 'read';
     let text: string;
     try {
-      text = readFileSync(join(proc, n, 'mountinfo'), 'utf8');
-    } catch {
-      continue;
+      text = fs.read(join(dir, 'mountinfo'));
+    } catch (err) {
+      return gone(err) ? 'gone' : 'failed';
     }
-    if (ns !== undefined) seen.add(ns);
-    yield text;
+    if (ns !== undefined && nsOf(dir) === ns) seen.add(ns);
+    texts.push(text);
+    return 'read';
+  };
+  /** Whether a thread whose table can't be read holds no namespace: gone, a zombie or dead. */
+  const dead = (dir: string): boolean => {
+    try {
+      const stat = fs.read(join(dir, 'stat'));
+      const state = stat.slice(stat.lastIndexOf(')') + 1).trim()[0];
+      return state === 'Z' || state === 'X';
+    } catch (err) {
+      return gone(err);
+    }
+  };
+  for (const n of fs.list(proc)) {
+    if (!/^\d+$/.test(n)) continue;
+    const at = join(proc, n);
+    if (readAt(at) !== 'failed') continue;
+    let tids: string[];
+    try {
+      tids = fs.list(join(at, 'task'));
+    } catch (err) {
+      if (gone(err)) continue;
+      return undefined;
+    }
+    let read = false;
+    let live = false;
+    for (const t of tids) {
+      const r = readAt(join(at, 'task', t));
+      if (r === 'read') {
+        read = true;
+        break;
+      }
+      if (r === 'failed' && !dead(join(at, 'task', t))) live = true;
+    }
+    if (!read && live) return undefined;
   }
+  if (texts.length === 0 || !seen.has(own)) return undefined;
+  return texts;
 }
 
 /**
  * A `MountCheck` over the live processes' mount namespaces (#391), read once, on its first
  * question, so a cleanup that finds nothing to remove reads nothing. Off Linux nothing is a mount
  * point for it (the sandbox residue is removed only on Linux, the checkout's placeholders aside).
- * If the mount tables can't be read at all, everything counts as one: nothing is removed.
+ * If the mount tables can't be read (`read` throws, returns undefined, or reads no table at all),
+ * everything counts as one: nothing is removed.
  */
 export function liveMountCheck(
-  read: () => Iterable<string> = liveMountinfo,
+  read: () => Iterable<string> | undefined = liveMountinfo,
   platform: NodeJS.Platform = process.platform,
 ): MountCheck {
   if (platform !== 'linux') return () => false;
@@ -348,7 +417,13 @@ export function liveMountCheck(
     if (points === undefined) {
       points = new Set();
       try {
-        for (const text of read()) for (const p of mountPoints(text)) points.add(p);
+        const texts = read();
+        let tables = 0;
+        for (const text of texts ?? []) {
+          tables++;
+          for (const p of mountPoints(text)) points.add(p);
+        }
+        unknown = tables === 0;
       } catch {
         unknown = true;
       }
@@ -437,13 +512,18 @@ export function residueRecord(r: SandboxResidue): ResidueRecord {
 
 /**
  * A residue snapshot read back from a record, or undefined if it is not one. The record lives in
- * the temp root, where a sandboxed command or any process of the user's can write, so it is
- * trusted only to make the removal keep more: every directory absolute and every `before` entry
- * a name its list has; its HOME the sweeping adapter's own (`home`, compared after symlinks; none
- * on both sides, or the same); the checkout and HOME real directories (never a symlink, nor
- * reached through one); and its ancestors recomputed from the checkout and HOME as at the start
- * (`residueDirs`), each taking the recorded `before` only when the record has that dir (a dir it
- * names that is not one of them is ignored, one it lacks is skipped).
+ * the temp root, where a sandboxed command or any process of the user's can write (#390), so it
+ * is checked: every directory absolute and every `before` entry a name its list has; its HOME the
+ * sweeping adapter's own (`home`, compared after symlinks; none on both sides, or the same); the
+ * checkout and HOME real directories (never a symlink, nor reached through one); and its ancestors
+ * recomputed from the checkout and HOME as at the start (`residueDirs`), each taking the recorded
+ * `before` only when the record has that dir (a dir it names that is not one of them is ignored,
+ * one it lacks is skipped). Still trusted: the checkout path (any real directory) and every
+ * `before` snapshot. So a forged record naming a dead host can make the sweep remove entries that
+ * were there before but are empty, of the listed names only (never one with content, a link, or
+ * one behind a symlinked parent), in HOME, in any real directory it names as the checkout (and an
+ * empty `.git` there), in that directory's ancestors (below HOME, or below `/` outside it) and in
+ * its main checkout. Moving the record out of the sandbox's write roots is tracked with #393.
  */
 export function residueFromRecord(
   o: unknown,
@@ -576,7 +656,9 @@ export function placeholderSnapshot(
  * never removed: it is linked back, or, if the name was taken again meanwhile, kept beside it as
  * `<name>.tacet-kept-<random>`. A directory is removed only while empty (`rmdir` refuses
  * otherwise). An entry that is a mount point in a live process's mount namespace (`mounted`, see
- * `removeSandboxResidue`) is kept and its path pushed onto `skipped`, if given (#391). Anything
+ * `removeSandboxResidue`, asked by the real path of `cwd`, as the mount tables name it; a `cwd`
+ * that does not resolve removes nothing) is kept and its path pushed onto `skipped`, if given
+ * (#391). Anything
  * that existed before, has content, or is a link is kept, and
  * nothing behind a symlinked parent is touched, so a Worker's own file is never removed unless it
  * is empty and has one of these names (an empty `.env` it wrote is removed too). For a session
@@ -592,12 +674,19 @@ export function removeSandboxPlaceholders(
   skipped?: string[],
 ): string[] {
   const removed: string[] = [];
+  // By its real path, as the mount tables name what bubblewrap holds: unknown, nothing goes.
+  let at: string;
+  try {
+    at = realpathSync(cwd);
+  } catch {
+    return removed;
+  }
   for (const p of list) {
     if (before.has(p)) continue;
-    const full = join(cwd, p);
+    const full = join(at, p);
     // Only inside the checkout: every parent of a nested entry must be a real directory, never a
     // symlink a Worker (or the user) made, which would lead the removal elsewhere (#164 review).
-    if (!parentsAreDirs(cwd, p)) continue;
+    if (!parentsAreDirs(at, p)) continue;
     try {
       const st = lstatSync(full);
       const file = st.isFile() && st.size === 0;

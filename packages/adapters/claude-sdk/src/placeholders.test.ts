@@ -21,6 +21,7 @@ import {
   liveMountinfo,
   mainCheckout,
   mountPoints,
+  type ProcReader,
   placeholderSnapshot,
   removeSandboxPlaceholders,
   removeSandboxResidue,
@@ -441,13 +442,145 @@ describe('mount points a running sandboxed command holds (#391)', () => {
       throw new Error('no /proc');
     }, 'linux');
     expect(broken('/w/anything')).toBe(true);
+    // Nor when the reader says it can't tell, or read no table.
+    expect(liveMountCheck(() => undefined, 'linux')('/w/anything')).toBe(true);
+    expect(liveMountCheck(() => [], 'linux')('/w/anything')).toBe(true);
+    // One table with nothing held: nothing is.
+    expect(liveMountCheck(() => [''], 'linux')('/w/anything')).toBe(false);
   });
 
   it('reads the live mount tables of this machine', () => {
     if (process.platform !== 'linux') return;
-    const texts = [...liveMountinfo()];
+    const texts = liveMountinfo() ?? [];
     expect(texts.length).toBeGreaterThan(0);
     expect(texts.flatMap(mountPoints)).toContain('/');
+  });
+
+  describe('every live process, read through its threads where it must be', () => {
+    type Entry = string | string[] | Error | (() => string);
+    const fail = (code: string) => Object.assign(new Error(code), { code });
+    /** A `/p` that holds `entries` (a list for a directory), and every `mountinfo` read. */
+    const fakeProc = (entries: Record<string, Entry>): ProcReader & { reads: string[] } => {
+      const reads: string[] = [];
+      const get = (p: string) => {
+        const e = entries[p];
+        if (e === undefined) throw fail('ENOENT');
+        if (e instanceof Error) throw e;
+        return typeof e === 'function' ? e() : e;
+      };
+      return {
+        reads,
+        list: (p) => {
+          const v = get(p);
+          if (!Array.isArray(v)) throw fail('ENOTDIR');
+          return v;
+        },
+        read: (p) => {
+          if (p.endsWith('/mountinfo')) reads.push(p);
+          const v = get(p);
+          if (typeof v !== 'string') throw fail('EISDIR');
+          return v;
+        },
+        link: (p) => {
+          const v = get(p);
+          if (typeof v !== 'string') throw fail('EINVAL');
+          return v;
+        },
+      };
+    };
+    const OWN = 'mnt:[1]';
+    /** A process in namespace `ns` whose own entry reads. */
+    const proc = (pid: number, ns: string, text: string): Record<string, Entry> => ({
+      [`/p/${pid}/ns/mnt`]: ns,
+      [`/p/${pid}/mountinfo`]: text,
+    });
+    /** A thread whose table can't be read (`code`), in state `state`. */
+    const unreadable = (at: string, state: string, code = 'EINVAL'): Record<string, Entry> => ({
+      [`${at}/ns/mnt`]: fail(code),
+      [`${at}/mountinfo`]: fail(code),
+      [`${at}/stat`]: `9 (a) b) ${state} 1 1`,
+    });
+    const me = (pids: string[]) => ({ '/p': ['self', ...pids], '/p/self/ns/mnt': OWN });
+
+    it('reads a process whose main thread exited through a thread still running', () => {
+      const fs = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        // The leader has exited (a zombie thread); thread 21 runs the sandboxed command.
+        ...unreadable('/p/20', 'Z'),
+        '/p/20/task': ['20', '21'],
+        ...unreadable('/p/20/task/20', 'Z'),
+        '/p/20/task/21/ns/mnt': 'mnt:[2]',
+        '/p/20/task/21/mountinfo': line(2, '/w/.vscode'),
+      });
+      const texts = liveMountinfo('/p', fs);
+      expect(texts?.flatMap(mountPoints)).toEqual(['/', '/w/.vscode']);
+    });
+
+    it('cannot tell when a live process reads through none of its threads', () => {
+      for (const code of ['EINVAL', 'EACCES']) {
+        const fs = fakeProc({
+          ...me(['10', '20']),
+          ...proc(10, OWN, line(1, '/')),
+          ...unreadable('/p/20', 'S', code),
+          '/p/20/task': ['20', '21'],
+          ...unreadable('/p/20/task/20', 'Z', code),
+          ...unreadable('/p/20/task/21', 'S', code),
+        });
+        expect(liveMountinfo('/p', fs), code).toBeUndefined();
+      }
+      // Nor when its threads can't even be listed.
+      const unlisted = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        ...unreadable('/p/20', 'S'),
+        '/p/20/task': fail('EACCES'),
+      });
+      expect(liveMountinfo('/p', unlisted)).toBeUndefined();
+    });
+
+    it('leaves out a process that vanished, or whose every thread is a zombie', () => {
+      const fs = fakeProc({
+        ...me(['10', '20', '30', '40']),
+        ...proc(10, OWN, line(1, '/')),
+        // Gone between the listing and the read.
+        '/p/20/mountinfo': fail('ENOENT'),
+        // Gone between the read and the thread listing.
+        ...unreadable('/p/30', 'S'),
+        // A zombie not yet reaped: it holds no mount namespace.
+        ...unreadable('/p/40', 'Z'),
+        '/p/40/task': ['40'],
+        ...unreadable('/p/40/task/40', 'Z'),
+      });
+      expect(liveMountinfo('/p', fs)?.flatMap(mountPoints)).toEqual(['/']);
+    });
+
+    it("cannot tell when nothing was read, or this process's own namespace was not", () => {
+      expect(liveMountinfo('/p', fakeProc(me([])))).toBeUndefined();
+      const others = fakeProc({ ...me(['20']), ...proc(20, 'mnt:[2]', line(2, '/')) });
+      expect(liveMountinfo('/p', others)).toBeUndefined();
+      // Its own namespace unknown too.
+      const noSelf = fakeProc({ '/p': ['10'], ...proc(10, OWN, line(1, '/')) });
+      expect(liveMountinfo('/p', noSelf)).toBeUndefined();
+    });
+
+    it('reads each namespace once, and never takes a reused pid for one it did not read', () => {
+      const fs = fakeProc({
+        ...me(['10', '11', '20', '21']),
+        ...proc(10, OWN, line(1, '/')),
+        ...proc(11, OWN, line(1, '/')),
+        // Pid 20 was reused while it was read: what it read was not namespace 2.
+        '/p/20/ns/mnt': (() => {
+          let n = 0;
+          return () => (n++ === 0 ? 'mnt:[2]' : 'mnt:[3]');
+        })(),
+        '/p/20/mountinfo': line(3, '/x'),
+        ...proc(21, 'mnt:[2]', line(2, '/w/.vscode')),
+      });
+      const texts = liveMountinfo('/p', fs);
+      expect(fs.reads).toEqual(['/p/10/mountinfo', '/p/20/mountinfo', '/p/21/mountinfo']);
+      expect(texts?.flatMap(mountPoints)).toEqual(['/', '/x', '/w/.vscode']);
+    });
   });
 
   it('keeps an empty entry that is a live mount point, and reports it as skipped', () => {
@@ -478,7 +611,7 @@ describe('mount points a running sandboxed command holds (#391)', () => {
     // Once the command is gone, a later cleanup removes them.
     const after = removeSandboxResidue(
       r,
-      liveMountCheck(() => [], 'linux'),
+      liveMountCheck(() => [''], 'linux'),
     );
     expect(after.skipped).toEqual([]);
     for (const p of held) expect(existsSync(p), p).toBe(false);
@@ -486,7 +619,7 @@ describe('mount points a running sandboxed command holds (#391)', () => {
 
   it('touches nothing in a checkout or HOME that became a symlink', () => {
     const r = residueSnapshot(cwd, home, 'linux');
-    const none = liveMountCheck(() => [], 'linux');
+    const none = liveMountCheck(() => [''], 'linux');
     for (const [dir, name] of [
       [cwd, '.vscode'],
       [home, '.zshenv'],
@@ -561,7 +694,7 @@ describe('the residue record the crash sweep reads (#391)', () => {
     if (r)
       removeSandboxResidue(
         r,
-        liveMountCheck(() => [], 'linux'),
+        liveMountCheck(() => [''], 'linux'),
       );
     expect(existsSync(join(unrelated, '.mcp.json'))).toBe(true);
     // An ancestor the record lacks is not cleaned with a guessed snapshot: it is skipped.
