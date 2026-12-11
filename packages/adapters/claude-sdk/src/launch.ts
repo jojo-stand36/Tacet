@@ -16,6 +16,7 @@ export {
   ANCESTOR_PLACEHOLDERS,
   CHECKOUT_RESIDUE,
   HOME_PLACEHOLDERS,
+  type MountCheck,
   placeholderSnapshot,
   removeSandboxPlaceholders,
   removeSandboxResidue,
@@ -28,8 +29,10 @@ export {
 export {
   CLAUDE_TMP_BUDGET,
   claudeTmpEnv,
+  type HeldResidue,
   makeClaudeTmpdir,
   refuseSharedCwd,
   releaseClaudeTmpdir,
+  releaseSessionResidue,
   sweepClaudeTmpdirs,
 } from './private-tmp.js';

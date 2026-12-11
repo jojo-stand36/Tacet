@@ -7,11 +7,13 @@ import {
   authEnv,
   claudeEnvAllow,
   claudeTmpEnv,
+  type HeldResidue,
+  type MountCheck,
   makeClaudeTmpdir,
   refuseSharedCwd,
   releaseClaudeTmpdir,
+  releaseSessionResidue,
   removeClaudeConfigDir,
-  removeSandboxResidue,
   repoOf,
   residueSnapshot,
   SANDBOX_ENV,
@@ -113,6 +115,11 @@ export interface PtyAdapterOptions {
    * `os.tmpdir()`.
    */
   tmpRoot?: string;
+  /**
+   * For tests: a fresh check of which paths a live process holds as mount points, asked for each
+   * cleanup of a session's sandbox residue (#391). Default: the live mount tables.
+   */
+  mountCheck?: () => MountCheck;
   /** For tests: the host token path checked at start (#291). Default: Claude Code's fixed one. */
   hostTokenFile?: string;
   /**
@@ -282,6 +289,11 @@ export class PtyAdapter implements AgentAdapter {
   #swept = false;
   /** Whether the private temp dirs crashed hosts left were swept (#326, #391). */
   #sweptTmp = false;
+  /**
+   * Closed sessions whose sandbox residue a command still held as mount points, with their private
+   * temp dirs: tried again at each start and close (#391).
+   */
+  #held: HeldResidue[] = [];
   /** Claude config roots (`<repo state>/claude-pty`) already swept for old sessions. */
   readonly #sweptRoots = new Set<string>();
 
@@ -340,8 +352,10 @@ export class PtyAdapter implements AgentAdapter {
       // Once per adapter, before this session's snapshot, so what the sweep removes is not taken
       // for the user's; its records must name the HOME this adapter's sessions run with (#391).
       this.#sweptTmp = true;
-      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME);
+      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck);
     }
+    // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
+    this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck);
 
     const vendorSessionId = opts.resume?.vendorSessionId ?? randomUUID();
     const handle: SessionHandle = { id: randomUUID(), vendorSessionId };
@@ -668,9 +682,12 @@ export class PtyAdapter implements AgentAdapter {
     this.#usage(s);
     for (const f of s.files) removeSessionFile(f);
     // A command Claude Code left running still holds some as mount points: they, the private temp
-    // dir and its record (which names them) stay, for the sweep once this host is gone (#391).
-    const held = s.placeholders ? removeSandboxResidue(s.placeholders).skipped.length > 0 : false;
-    if (s.tmpDir && !held) releaseClaudeTmpdir(s.tmpDir);
+    // dir and its record (which names them) stay, tried again at this adapter's next start or
+    // close, and by the sweep once this host is gone (#391).
+    this.#held = releaseSessionResidue(
+      [...this.#held, { residue: s.placeholders, tmpDir: s.tmpDir }],
+      this.#opts.mountCheck,
+    );
     await this.#hooks.unregister(s.hookKey);
     this.#setState(s, 'done');
     s.events.end();

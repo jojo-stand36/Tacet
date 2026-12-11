@@ -99,6 +99,8 @@ interface TmpOwner {
   host: number;
   ns: string;
   residue?: SandboxResidue;
+  /** Its residue reads back, but only for another HOME than the sweeping adapter's. */
+  otherHome?: boolean;
 }
 
 function pidNamespace(): string {
@@ -167,6 +169,40 @@ export function makeClaudeTmpdir(
   return { dir };
 }
 
+/** A session's residue and private temp dir, as a close leaves them for a later try (#391). */
+export interface HeldResidue {
+  residue?: SandboxResidue | undefined;
+  tmpDir?: string | undefined;
+}
+
+/**
+ * For each session (one closing, and those an earlier close kept): remove what its sandbox left
+ * (`removeSandboxResidue`) and, once nothing of it is held as a mount point, its private temp dir
+ * and record (#391). The adapters call it at each close and at each start (before the new
+ * session's snapshot): a kept session's record names this host, which still runs, so no sweep
+ * removes it while the adapter lives. `mountCheck` gives a fresh check for each session, so each
+ * reads the mount tables again (and only if it has something to remove). Returns the sessions
+ * still held, for the next try. Never throws.
+ */
+export function releaseSessionResidue(
+  sessions: readonly HeldResidue[],
+  mountCheck: () => MountCheck = () => liveMountCheck(),
+): HeldResidue[] {
+  return sessions.filter((s) => {
+    let held = false;
+    if (s.residue) {
+      try {
+        held = removeSandboxResidue(s.residue, mountCheck()).skipped.length > 0;
+      } catch {
+        // Kept for the next try: it only ever leaves an empty entry in place.
+        held = true;
+      }
+    }
+    if (!held && s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+    return held;
+  });
+}
+
 /** Remove a private temp dir, read-only placeholders included, then its record. Never throws. */
 export function releaseClaudeTmpdir(dir: string): void {
   removeTree(dir);
@@ -210,7 +246,8 @@ function removeTree(dir: string): void {
 
 /**
  * The owner record of `dir`: only a regular file of this user's, never through a link. Its
- * residue is checked against `home`, the sweeping adapter's HOME (`residueFromRecord`).
+ * residue is checked against `home`, the sweeping adapter's HOME (`residueFromRecord`); one that
+ * would read back with its own recorded HOME instead is marked `otherHome`.
  */
 function readOwner(
   dir: string,
@@ -228,12 +265,25 @@ function readOwner(
     if (typeof o.host !== 'number' || !Number.isInteger(o.host) || typeof o.ns !== 'string') {
       return undefined;
     }
-    // A residue that does not read back is left alone; the dir itself still goes.
     const residue = o.residue === undefined ? undefined : residueFromRecord(o.residue, home);
-    return { host: o.host, ns: o.ns, ...(residue ? { residue } : {}) };
+    // Refused only for its HOME: the adapter whose sessions run with that HOME can still clean it.
+    const otherHome =
+      o.residue !== undefined && !residue && residueFromRecord(o.residue, recordHome(o.residue));
+    return {
+      host: o.host,
+      ns: o.ns,
+      ...(residue ? { residue } : {}),
+      ...(otherHome ? { otherHome: true } : {}),
+    };
   } catch {
     return undefined;
   }
+}
+
+/** The HOME a residue record names, if it names one. */
+function recordHome(residue: unknown): string | undefined {
+  const dir = (residue as { home?: { dir?: unknown } | null } | null)?.home?.dir;
+  return typeof dir === 'string' ? dir : undefined;
 }
 
 /**
@@ -246,16 +296,19 @@ function readOwner(
  * left in its checkout, the checkout's ancestors, the main checkout and HOME, as its record
  * names, is removed by the rule of `removeSandboxResidue` (#391): a session whose host died never
  * closed, so its close never did. The record is checked first (`residueFromRecord`: `home` is the
- * HOME the sweeping adapter's sessions run with, which must be the record's), and a residue that
- * does not pass is left alone. When an entry is kept because a sandboxed command still holds it
- * as a mount point, the dir and its record stay too, for a later sweep. A record whose dir is gone
- * goes too. Returns how many dirs were removed; never throws.
+ * HOME the sweeping adapter's sessions run with, which must be the record's). A residue that would
+ * pass but for its HOME keeps the dir and record, for the adapter whose sessions run with that
+ * HOME (a record with no HOME and a sweeper with one, or the reverse, alike); any other residue
+ * that does not pass is left alone and the dir goes. When an entry is kept because a sandboxed
+ * command still holds it as a mount point, the dir and its record stay too, for a later sweep.
+ * The mount tables are read afresh for each record (`mountCheck`), and only for one with something
+ * to remove. A record whose dir is gone goes too. Returns how many dirs were removed; never throws.
  */
 export function sweepClaudeTmpdirs(
   root = tmpdir(),
   home?: string,
-  /** Which paths a live process holds as mount points; the live mount tables by default. */
-  mounted: MountCheck = liveMountCheck(),
+  /** A fresh check of which paths a live process holds as mount points; the live mount tables. */
+  mountCheck: () => MountCheck = () => liveMountCheck(),
 ): number {
   let names: string[];
   try {
@@ -284,10 +337,11 @@ export function sweepClaudeTmpdirs(
       if (!st.isDirectory()) continue;
       const owner = readOwner(path, me, home);
       if (!owner?.ns || !here || owner.ns !== here || running(owner.host)) continue;
+      if (owner.otherHome) continue;
       if (owner.residue) {
         try {
           // A command still running holds some: the dir and its record stay for the next sweep.
-          if (removeSandboxResidue(owner.residue, mounted).skipped.length > 0) continue;
+          if (removeSandboxResidue(owner.residue, mountCheck()).skipped.length > 0) continue;
         } catch {
           // Only ever leaves an empty entry in place.
         }

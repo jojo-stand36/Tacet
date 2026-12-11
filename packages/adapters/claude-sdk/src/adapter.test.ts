@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type {
   Options,
   Query,
@@ -25,7 +25,7 @@ import { AsyncQueue } from '@tacet/core';
 import { repoStateDir } from '@tacet/core/node';
 import { EventTap } from '@tacet/core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ClaudeSdkAdapter, toPermissionResult } from './adapter.js';
+import { ClaudeSdkAdapter, type ClaudeSdkAdapterOptions, toPermissionResult } from './adapter.js';
 import { AuthRoutingError } from './auth.js';
 import { ownOwnerDirName } from './mcp-config.js';
 
@@ -542,7 +542,11 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
       writeFileSync(join(bin, 'socat'), '#!/bin/sh\n', { mode: 0o755 });
     });
     afterEach(() => rmSync(short, { recursive: true, force: true }));
-    const sandboxed = (stub: ReturnType<typeof stubQuery>, warnings: string[] = []) =>
+    const sandboxed = (
+      stub: ReturnType<typeof stubQuery>,
+      warnings: string[] = [],
+      extra: Partial<ClaudeSdkAdapterOptions> = {},
+    ) =>
       new ClaudeSdkAdapter({
         query: stub.fn,
         baseEnv: { PATH: bin, ANTHROPIC_API_KEY: FAKE_KEY, HOME: join(root, 'home') },
@@ -551,6 +555,7 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
         hostTokenFile: join(root, 'no-host-token'),
         tmpRoot: short,
         onWarning: (m) => warnings.push(m),
+        ...extra,
       });
 
     it('refuses a cwd that is, or holds, a shared dir, before anything starts', async () => {
@@ -594,6 +599,50 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
         mkdirSync(join(dir, 'claude-0', '.claude'), { recursive: true });
         writeFileSync(join(dir, 'claude-0', '.claude', 'p'), '', { mode: 0o444 });
         await adapter.close(h);
+        expect(readdirSync(short)).toEqual([]);
+      },
+    );
+
+    it.runIf(process.platform === 'linux')(
+      'keeps what a running command holds at close, and tries it again at each start and close (#391)',
+      async () => {
+        const wt = join(root, 'wt');
+        mkdirSync(wt, { recursive: true });
+        // Claude Code died mid-command: bubblewrap still holds `.github` for the command it ran.
+        let holding = true;
+        const stub = stubQuery();
+        const adapter = sandboxed(stub, [], {
+          mountCheck: () => (p) => holding && p === join(wt, '.github'),
+        });
+        const a = await adapter.start({ cwd: wt });
+        const dirA = stub.calls[0]?.env?.CLAUDE_CODE_TMPDIR as string;
+        writeFileSync(join(wt, '.github'), '');
+        writeFileSync(join(wt, '.bashrc'), '');
+        await adapter.close(a);
+        expect(existsSync(join(wt, '.bashrc'))).toBe(false);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        // Its record names this host, which runs on: no sweep would remove it.
+        expect(existsSync(dirA)).toBe(true);
+        expect(existsSync(`${dirA}.owner`)).toBe(true);
+        // Still held when the next session starts, so kept; gone by that session's close.
+        const b = await adapter.start({ cwd: wt });
+        expect(existsSync(dirA)).toBe(true);
+        holding = false;
+        await adapter.close(b);
+        expect(existsSync(join(wt, '.github'))).toBe(false);
+        expect(readdirSync(short)).toEqual([]);
+        // Kept at a close, then removed at the next start, before that session's snapshot.
+        const c = await adapter.start({ cwd: wt });
+        writeFileSync(join(wt, '.github'), '');
+        holding = true;
+        await adapter.close(c);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        holding = false;
+        const d = await adapter.start({ cwd: wt });
+        expect(existsSync(join(wt, '.github'))).toBe(false);
+        const dirD = stub.calls[3]?.env?.CLAUDE_CODE_TMPDIR as string;
+        expect(readdirSync(short).sort()).toEqual([basename(dirD), `${basename(dirD)}.owner`]);
+        await adapter.close(d);
         expect(readdirSync(short)).toEqual([]);
       },
     );

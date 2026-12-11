@@ -291,6 +291,61 @@ describe('PtyAdapter (fake claude)', () => {
     }
   });
 
+  it.runIf(process.platform === 'linux')(
+    'keeps what a running command holds at close, and tries it again at each start and close (#391)',
+    async () => {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'bwrap'), '#!/bin/sh\n', { mode: 0o755 });
+      writeFileSync(join(bin, 'socat'), '#!/bin/sh\n', { mode: 0o755 });
+      const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+      try {
+        const wt = join(root, 'wt');
+        // Claude Code died mid-command: bubblewrap still holds `.github` for the command it ran.
+        let holding = true;
+        const adapter = make(
+          { PATH: bin },
+          {
+            subprocessScrub: true,
+            tmpRoot: short,
+            mountCheck: () => (p: string) => holding && p === join(wt, '.github'),
+          },
+        );
+        const a = await adapter.start({ cwd: wt });
+        const dirA = fake().opts.env.CLAUDE_CODE_TMPDIR as string;
+        writeFileSync(join(wt, '.github'), '');
+        writeFileSync(join(wt, '.bashrc'), '');
+        await adapter.close(a);
+        expect(existsSync(join(wt, '.bashrc'))).toBe(false);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        // Its record names this host, which runs on: no sweep would remove it.
+        expect(existsSync(dirA)).toBe(true);
+        expect(existsSync(`${dirA}.owner`)).toBe(true);
+        // Still held when the next session starts, so kept; gone by that session's close.
+        const b = await adapter.start({ cwd: wt });
+        expect(existsSync(dirA)).toBe(true);
+        holding = false;
+        await adapter.close(b);
+        expect(existsSync(join(wt, '.github'))).toBe(false);
+        expect(readdirSync(short)).toEqual([]);
+        // Kept at a close, then removed at the next start, before that session's snapshot.
+        const c = await adapter.start({ cwd: wt });
+        writeFileSync(join(wt, '.github'), '');
+        holding = true;
+        await adapter.close(c);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        holding = false;
+        const d = await adapter.start({ cwd: wt });
+        expect(existsSync(join(wt, '.github'))).toBe(false);
+        expect(readdirSync(short)).toHaveLength(2);
+        await adapter.close(d);
+        expect(readdirSync(short)).toEqual([]);
+      } finally {
+        rmSync(short, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('refuses what it cannot do safely', async () => {
     const cwd = join(root, 'wt');
     await expect(make({ ANTHROPIC_API_KEY: '' }).start({ cwd })).rejects.toThrow(
