@@ -327,9 +327,14 @@ export function removeSandboxResidue(
  * that forces modes) a live git's lock is also 0444 and empty until it writes the new config into
  * it; but git holds it open from creating it until it closes it just before the rename (seen with
  * git 2.43). What is left: a lock its holder has closed but not yet renamed or removed, one a tool
- * creates and opens only later (not git's way), and one held by another user's process (root's, for
- * a user who is not root), whose open files this user can't read. Each such lock is also 0444 and
- * empty only under a `umask` with every write bit set or on a file system that forces modes.
+ * creates and opens only later (not git's way), one held by another user's process (root's, for
+ * a user who is not root), whose open files this user can't read, one held, when this user is
+ * root, by a process with permitted capabilities this process lacks in its effective set (whose
+ * open files the kernel hides from it likewise), and one a process has open only under another
+ * name (a hard link; the check `stat`s only fds whose link names a `config.lock`). Each such lock
+ * is also 0444 and empty only under a `umask` with every write bit set or on a file system that
+ * forces modes. The other way, an fd of the user's whose link or file can't be read (`ESTALE`,
+ * `EIO`) keeps the lock for as long as it stays open.
  * Renamed aside and checked again there (the same file, still a lock by this rule) before it is
  * unlinked (`removeEmptyFile`). A crash between the two leaves an empty `.tacet-rm-<hex>` in
  * `gitDir`, and a lock that changed meanwhile while its name was taken again is kept as
@@ -358,7 +363,7 @@ export function removeSandboxConfigLock(
     if (held) return 'held';
     let inUse: boolean;
     try {
-      inUse = open({ dev: first.dev, ino: first.ino });
+      inUse = open({ dev: first.dev, ino: first.ino, path: lock });
     } catch {
       inUse = true;
     }
@@ -571,26 +576,35 @@ export function liveMountCheck(
   });
 }
 
-/** A file as `lstat` names it: the device and inode the open-file check looks for (#395). */
+/** A file as `lstat` names it: its device and inode (#395). */
 export interface FileId {
   dev: number;
   ino: number;
 }
 
+/** What the open-file check looks for (#395): the file's device and inode, and its path. */
+export interface OpenFile extends FileId {
+  path: string;
+}
+
 /**
- * Whether a file (`FileId`) is open in a live process now (#395), or that can't be told: either
+ * Whether a file (`OpenFile`) is open in a live process now (#395), or that can't be told: either
  * way it must be kept. A check that throws counts as open.
  */
-export type OpenCheck = (file: FileId) => boolean;
+export type OpenCheck = (file: OpenFile) => boolean;
 
-/** How `liveOpenCheck` reads `/proc`: `ProcReader`'s calls, and `id`, the device and inode. */
-export interface FdReader extends Pick<ProcReader, 'list' | 'read' | 'owner'> {
+/**
+ * How `liveOpenCheck` reads `/proc`: `ProcReader`'s calls (`link` for the text of an fd's link),
+ * and `id`, the device and inode of the file an fd names (`stat` through the link).
+ */
+export interface FdReader extends Pick<ProcReader, 'list' | 'read' | 'link' | 'owner'> {
   id(path: string): FileId;
 }
 
 const NODE_FD: FdReader = {
   list: (p) => readdirSync(p),
   read: (p) => readFileSync(p, 'utf8'),
+  link: (p) => readlinkSync(p),
   owner: (p) => statSync(p).uid,
   id: (p) => {
     const st = statSync(p);
@@ -600,16 +614,31 @@ const NODE_FD: FdReader = {
 
 /**
  * An `OpenCheck` over the live processes' open files (#395): each question walks every
- * `/proc/<pid>/fd/*` and compares the device and inode each names (`stat` through the link) with
- * the file's. A process whose own `fd` can't be listed (its main thread has exited while other
- * threads run, say) is read through its threads' (`/proc/<pid>/task/<tid>/fd`); one that has
- * vanished, or whose threads are all zombies, is left out, and so, as for `liveMountinfo`, is one
- * that can't be read and that another user owns (`hidepid`, or a process that is not dumpable,
- * whose `/proc` entry the kernel gives to root), or that has permitted capabilities this process
- * lacks (`CapPrm` in its `status`: the kernel shows a process's open files only to one with at
- * least its capabilities, so a container's init, say, counts as another user's). A process of this user's (`uid`; anyone's, when
- * that can't be told) that still exists but can't be read counts as holding it, as does a `proc`
- * that can't be listed. Off Linux, where there is no such `/proc`, everything counts as open.
+ * `/proc/<pid>/fd/*`, reads each link's text (`readlink`, which the kernel answers from its own
+ * record of the path and never asks the file's file system), and only for an fd whose text is the
+ * file's path or ends in `/<its name>` compares the device and inode (`stat` through the link)
+ * with the file's. So a hung FUSE or NFS file some process has open never hangs the check, unless
+ * it has the same name; a process in another mount namespace (a sandbox's) shows the path as its
+ * namespace names it, hence the name alone; and a file a process has open only under another name
+ * (a hard link) is not seen. An fd whose link or file can't be read (`ESTALE`, `EIO`, `EACCES`)
+ * leaves that table unread, and a process of this user's then counts as holding the file for as
+ * long as it keeps that fd open, which may be the rest of its life: the lock is kept until then.
+ *
+ * A process whose own `fd` can't be listed (its main thread has exited while other threads run,
+ * say), or lists empty (as it does for root once the main thread has exited, so an empty list is
+ * no answer), is read through its threads' (`/proc/<pid>/task/<tid>/fd`), up to the first that
+ * lists a table that is not empty: threads with fd tables of their own (`clone` without
+ * `CLONE_FILES`) are rare, and only that first table is read. One that has vanished, or whose
+ * threads are all zombies, is left out, and so, as for `liveMountinfo`, is one that can't be read
+ * and that another user owns (`hidepid`, or a process that is not dumpable, whose `/proc` entry
+ * the kernel gives to root). When this process is root (`uid` 0, the case seen: a container's
+ * init with a capability more than the session), one that has permitted capabilities this
+ * process lacks in its effective set (`CapPrm` in its `status` against this process's `CapEff`:
+ * the kernel shows a process's open files to a process of the same user only when its permitted
+ * set lies within the caller's effective set, or the caller has `CAP_SYS_PTRACE`) is left out
+ * too, as if another user's. A process of this user's (`uid`; anyone's, when that can't be told)
+ * that still exists but can't be read counts as holding it, as does a `proc` that can't be listed.
+ * Off Linux, where there is no such `/proc`, everything counts as open.
  */
 export function liveOpenCheck(
   proc = '/proc',
@@ -618,38 +647,45 @@ export function liveOpenCheck(
   platform: NodeJS.Platform = process.platform,
 ): OpenCheck {
   if (platform !== 'linux') return () => true;
-  /** A process's permitted capabilities, from its `status`; undefined if they can't be read. */
-  const caps = (dir: string): bigint | undefined => {
+  /** A capability set (`CapPrm`, `CapEff`) from a process's `status`; undefined if unread. */
+  const caps = (dir: string, set: 'CapPrm' | 'CapEff'): bigint | undefined => {
     try {
-      const m = /^CapPrm:\s*([0-9a-f]+)$/m.exec(fs.read(join(dir, 'status')));
+      const m = new RegExp(`^${set}:\\s*([0-9a-f]+)$`, 'm').exec(fs.read(join(dir, 'status')));
       return m?.[1] === undefined ? undefined : BigInt(`0x${m[1]}`);
     } catch {
       return undefined;
     }
   };
   return (file) => {
-    const mine = caps(join(proc, 'self'));
+    const mine = uid === 0 ? caps(join(proc, 'self'), 'CapEff') : undefined;
+    const name = `/${basename(file.path)}`;
     /**
-     * Whether a process that can't be read may be left out: another user's, or one with
-     * capabilities this process lacks, whose open files the kernel shows only to a process with
-     * at least its capabilities (a container's init, say), so it counts as another user's.
+     * Whether a process that can't be read may be left out: another user's, or, for root, one
+     * whose permitted capabilities this process lacks in its effective set, whose open files the
+     * kernel then hides as it does another user's.
      */
     const ignorable = (at: string): boolean => {
       if (othersProcess(fs, at, uid)) return true;
-      const theirs = caps(at);
-      return mine !== undefined && theirs !== undefined && (theirs & ~mine) !== 0n;
+      if (mine === undefined) return false;
+      const theirs = caps(at, 'CapPrm');
+      return theirs !== undefined && (theirs & ~mine) !== 0n;
     };
-    /** One fd table: holds the file, does not, gone, or not read. */
-    const holds = (fdDir: string): 'yes' | 'no' | 'gone' | 'failed' => {
+    /** One fd table: holds the file, does not, lists no fd, gone, or not read. */
+    const holds = (fdDir: string): 'yes' | 'no' | 'empty' | 'gone' | 'failed' => {
       let fds: string[];
       try {
         fds = fs.list(fdDir);
       } catch (err) {
         return gone(err) ? 'gone' : 'failed';
       }
+      if (fds.length === 0) return 'empty';
       for (const fd of fds) {
+        const at = join(fdDir, fd);
         try {
-          const id = fs.id(join(fdDir, fd));
+          const text = fs.link(at);
+          // Only a file of its name is `stat`ed: no other fd's file system is ever asked.
+          if (text !== file.path && !text.endsWith(name)) continue;
+          const id = fs.id(at);
           if (id.dev === file.dev && id.ino === file.ino) return 'yes';
         } catch (err) {
           // Closed meanwhile; anything else leaves the table unread.

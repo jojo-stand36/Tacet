@@ -9,9 +9,12 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
+  readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -946,7 +949,7 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
         // Under `umask 0222` mode and size alone would take it for the sandbox's.
         if (mask === '0222') expect(st.mode & 0o777).toBe(0o444);
         expect(removeSandboxConfigLock(dir, none()), mask).toBe('kept');
-        expect(liveOpenCheck()({ dev: st.dev, ino: st.ino })).toBe(true);
+        expect(liveOpenCheck()({ dev: st.dev, ino: st.ino, path: lock })).toBe(true);
         expect(existsSync(lock)).toBe(true);
       } finally {
         // SIGTERM: git removes its own lock as it exits.
@@ -1001,13 +1004,19 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
   describe('the open-file check, over every live process', () => {
     const fail = (code: string) => Object.assign(new Error(code), { code });
     const ME = 1000;
-    const LOCK = { dev: 7, ino: 42 };
+    const LOCK = { dev: 7, ino: 42, path: '/r/.git/config.lock' };
     const OTHER = { dev: 7, ino: 43 };
-    type Entry = string[] | { dev: number; ino: number } | string | Error;
-    /** A `/p` holding `entries` (a list for a directory, an id for an fd); owners as `<path>@uid`. */
+    type Fd = { dev: number; ino: number; link?: string | Error; stat?: Error };
+    type Entry = string[] | Fd | string | Error;
+    /**
+     * A `/p` holding `entries`: a list for a directory, text for a file, an id for an fd (whose
+     * link names the lock's path unless `link` says otherwise, and whose `stat` throws `stat`).
+     * Owners by path (this user's by default); `stated` collects the fds `stat`ed.
+     */
     const fakeFd = (
       entries: Record<string, Entry>,
       owners: Record<string, number | Error> = {},
+      stated: string[] = [],
     ): FdReader => {
       const get = (p: string) => {
         const e = entries[p];
@@ -1031,15 +1040,26 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
           if (o instanceof Error) throw o;
           return o ?? ME;
         },
+        link: (p) => {
+          const v = get(p);
+          if (Array.isArray(v) || typeof v === 'string') throw fail('EINVAL');
+          if (v.link instanceof Error) throw v.link;
+          return v.link ?? LOCK.path;
+        },
         id: (p) => {
           const v = get(p);
           if (Array.isArray(v) || typeof v === 'string') throw fail('EINVAL');
-          return v;
+          stated.push(p);
+          if (v.stat) throw v.stat;
+          return { dev: v.dev, ino: v.ino };
         },
       };
     };
-    const check = (entries: Record<string, Entry>, owners?: Record<string, number | Error>) =>
-      liveOpenCheck('/p', fakeFd(entries, owners), ME, 'linux')(LOCK);
+    const check = (
+      entries: Record<string, Entry>,
+      owners?: Record<string, number | Error>,
+      uid: number | null = ME,
+    ) => liveOpenCheck('/p', fakeFd(entries, owners), uid, 'linux')(LOCK);
 
     it('finds a process that has it open, and none where none has', () => {
       const base = {
@@ -1088,17 +1108,27 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       expect(check({ ...denied, ...thread('1', 'S'), ...thread('2', 'S') }, { '/p/1': 0 })).toBe(
         false,
       );
-      // One with capabilities this process lacks (the kernel refuses it as for another user's).
+      // For root, one with permitted capabilities beyond root's effective ones (the kernel hides
+      // its open files as another user's); only root's effective set counts, not its permitted.
       const capped = (theirs: string) => ({
         ...denied,
         ...thread('1', 'S'),
         ...thread('2', 'S'),
-        '/p/self/status': 'Name:\tnode\nCapPrm:\t000001fffeffffff\n',
+        '/p/self/status': 'Name:\tnode\nCapPrm:\t000001ffffffffff\nCapEff:\t000001fffeffffff\n',
         '/p/1/status': `Name:\tinit\nCapPrm:\t${theirs}\n`,
       });
-      expect(check(capped('000001ffffffffff'))).toBe(false);
-      expect(check(capped('0000000000000000'))).toBe(true);
-      expect(check({ ...capped('000001ffffffffff'), '/p/self/status': fail('EACCES') })).toBe(true);
+      const owned = { '/p/1': 0 };
+      expect(check(capped('000001ffffffffff'), owned, 0)).toBe(false);
+      expect(check(capped('000001fffeffffff'), owned, 0)).toBe(true);
+      expect(check(capped('0000000000000000'), owned, 0)).toBe(true);
+      expect(
+        check({ ...capped('000001ffffffffff'), '/p/self/status': fail('EACCES') }, owned, 0),
+      ).toBe(true);
+      expect(
+        check({ ...capped('000001ffffffffff'), '/p/1/status': fail('EACCES') }, owned, 0),
+      ).toBe(true);
+      // Not for a user who is not root: such a process of theirs counts as holding it.
+      expect(check(capped('000001ffffffffff'))).toBe(true);
       // Threads that can't be listed: kept for this user's, left out for another's.
       expect(check({ '/p': ['1'], '/p/1/fd': fail('EACCES'), '/p/1/task': fail('EACCES') })).toBe(
         true,
@@ -1120,6 +1150,105 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       ).toBe(true);
     });
 
+    it('stats only an fd whose link names a file of its name, so no other file system is asked', () => {
+      const stated: string[] = [];
+      const at = (fds: Record<string, Fd>) =>
+        liveOpenCheck(
+          '/p',
+          fakeFd(
+            {
+              '/p': ['1'],
+              '/p/1/fd': Object.keys(fds),
+              ...Object.fromEntries(Object.entries(fds).map(([n, v]) => [`/p/1/fd/${n}`, v])),
+            },
+            {},
+            stated,
+          ),
+          ME,
+          'linux',
+        )(LOCK);
+      // Another file (say on a hung NFS mount), a socket, a pipe: never `stat`ed.
+      const hung = { ...LOCK, link: '/mnt/nfs/file', stat: fail('EIO') };
+      expect(
+        at({
+          '0': hung,
+          '1': { ...OTHER, link: 'socket:[123]' },
+          '2': { ...OTHER, link: 'pipe:[9]' },
+          '3': { ...OTHER, link: '/r/.git/config.lock.bak' },
+        }),
+      ).toBe(false);
+      expect(stated).toEqual([]);
+      // Its own path, or the name alone (a sandbox's mount namespace names the path its way).
+      expect(at({ '0': hung, '3': LOCK })).toBe(true);
+      expect(at({ '4': { ...LOCK, link: '/newroot/r/.git/config.lock' } })).toBe(true);
+      expect(at({ '4': { ...OTHER, link: '/other/.git/config.lock' } })).toBe(false);
+      expect(stated).toEqual(['/p/1/fd/3', '/p/1/fd/4', '/p/1/fd/4']);
+      // Closed between the listing and the read: left out.
+      expect(at({ '5': { ...LOCK, link: fail('ENOENT') } })).toBe(false);
+    });
+
+    it("keeps it while one of this user's has an fd of its name whose link or file can't be read", () => {
+      const one = (fd: Fd, owners?: Record<string, number | Error>) =>
+        check(
+          {
+            '/p': ['1'],
+            '/p/1/fd': ['3'],
+            '/p/1/fd/3': fd,
+            '/p/1/task': ['1'],
+            '/p/1/task/1/fd': ['3'],
+            '/p/1/task/1/fd/3': fd,
+            '/p/1/task/1/stat': '1 (a) S 1',
+          },
+          owners,
+        );
+      for (const code of ['ESTALE', 'EIO', 'EACCES']) {
+        expect(one({ ...OTHER, stat: fail(code) }), code).toBe(true);
+        expect(one({ ...OTHER, link: fail(code) }), code).toBe(true);
+        expect(one({ ...OTHER, stat: fail(code) }, { '/p/1': 0 }), code).toBe(false);
+      }
+    });
+
+    it('reads an empty `fd` through the threads (root sees one once the main thread exits)', () => {
+      const leaderGone = {
+        '/p': ['1'],
+        '/p/1/fd': [],
+        '/p/1/task': ['1', '2'],
+        '/p/1/task/1/fd': [],
+        '/p/1/task/1/stat': '1 (a) Z 1',
+      };
+      expect(check({ ...leaderGone, '/p/1/task/2/fd': ['3'], '/p/1/task/2/fd/3': LOCK })).toBe(
+        true,
+      );
+      expect(check({ ...leaderGone, '/p/1/task/2/fd': ['3'], '/p/1/task/2/fd/3': OTHER })).toBe(
+        false,
+      );
+      // No fd anywhere: it holds nothing.
+      expect(check({ ...leaderGone, '/p/1/task/2/fd': [] })).toBe(false);
+      // A live thread that can't be read: kept for this user's, left out for another's.
+      const denied = {
+        ...leaderGone,
+        '/p/1/task/2/fd': fail('EACCES'),
+        '/p/1/task/2/stat': '2 (a) S 1',
+      };
+      expect(check(denied)).toBe(true);
+      expect(check(denied, { '/p/1': 0 })).toBe(false);
+      // Threads that can't be listed: unknown, as for an `fd` that can't be listed.
+      expect(check({ '/p': ['1'], '/p/1/fd': [], '/p/1/task': fail('EACCES') })).toBe(true);
+      expect(check({ '/p': ['1'], '/p/1/fd': [], '/p/1/task': fail('ENOENT') })).toBe(false);
+    });
+
+    it('reads only the first thread table that is not empty (separate fd tables are rare)', () => {
+      const own = {
+        '/p': ['1'],
+        '/p/1/fd': fail('EACCES'),
+        '/p/1/task': ['1', '2'],
+        '/p/1/task/1/fd': ['3'],
+        '/p/1/task/2/fd': ['4'],
+      };
+      expect(check({ ...own, '/p/1/task/1/fd/3': OTHER, '/p/1/task/2/fd/4': LOCK })).toBe(false);
+      expect(check({ ...own, '/p/1/task/1/fd/3': LOCK, '/p/1/task/2/fd/4': OTHER })).toBe(true);
+    });
+
     it("counts everything as open where `/proc` can't be listed, or off Linux", () => {
       expect(check({})).toBe(true);
       expect(liveOpenCheck('/p', fakeFd({ '/p': [] }), ME, 'darwin')(LOCK)).toBe(true);
@@ -1127,13 +1256,28 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
 
     it('reads the real `/proc`: this process has its own open file open', () => {
       if (process.platform !== 'linux') return;
-      const file = join(root, 'open');
+      const file = join(root, 'config.lock');
       writeFileSync(file, '');
       const st = lstatSync(file);
-      expect(liveOpenCheck()({ dev: st.dev, ino: st.ino })).toBe(false);
+      const id = { dev: st.dev, ino: st.ino, path: file };
+      // The real `/proc`, listing only this process: another process of this user's on the host
+      // that can't be read would otherwise count as holding it.
+      const self: FdReader = {
+        list: (p) => (p === '/proc' ? [String(process.pid)] : readdirSync(p)),
+        read: (p) => readFileSync(p, 'utf8'),
+        link: (p) => readlinkSync(p),
+        owner: (p) => statSync(p).uid,
+        id: (p) => {
+          const s = statSync(p);
+          return { dev: s.dev, ino: s.ino };
+        },
+      };
+      expect(liveOpenCheck('/proc', self)(id)).toBe(false);
       const fd = openSync(file, 'r');
       try {
-        expect(liveOpenCheck()({ dev: st.dev, ino: st.ino })).toBe(true);
+        expect(liveOpenCheck('/proc', self)(id)).toBe(true);
+        // Every process: more can only hold it.
+        expect(liveOpenCheck()(id)).toBe(true);
       } finally {
         closeSync(fd);
       }
