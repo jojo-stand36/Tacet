@@ -226,7 +226,10 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
       expect(seen).toContain('done');
       if (process.platform === 'linux') {
         // Nothing named `.git` in the cwd, above it (up to the test's own dir), in HOME or in
-        // the temp dir, after the command or after close (macOS: not run).
+        // the temp dir, after the command or after close (macOS: not checked).
+        // The command itself sees the empty `.git` bubblewrap mounts, so a pin that drops the
+        // mechanism fails here and the matrix row gets re-checked.
+        expect(seen).toContain('command sees .git');
         expect(leftWhileOpen).toEqual([]);
         expect(left).toEqual([]);
       }
