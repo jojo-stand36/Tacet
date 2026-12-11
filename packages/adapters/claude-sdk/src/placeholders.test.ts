@@ -1154,7 +1154,7 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
         '/p/self/status': status({ uid: 0, prm: '000001ffffffffff', eff: '000001fffef7ffff' }),
         '/p/1/status': status({ uid: 0, prm: theirs }),
       });
-      const owned = { '/p/1': 0 };
+      const owned = { '/p/1': 0, '/p/1/fd': 0 };
       expect(check(capped('000001ffffffffff'), owned, 0)).toBe(false);
       expect(check(capped('000001fffef7ffff'), owned, 0)).toBe(true);
       expect(check(capped('0000000000000000'), owned, 0)).toBe(true);
@@ -1185,9 +1185,46 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       ).toBe(true);
     });
 
-    it("leaves out one of this user's the kernel hides for its ids or capabilities (GitHub's runner)", () => {
-      // GitHub's Ubuntu runner, as its non-root `runner`: a process of the same user whose `fd`
-      // lists but whose links can't be read (`EACCES`), for no reason but its credentials.
+    it("leaves out one of this user's the kernel hides by design (GitHub's runner)", () => {
+      // GitHub's Ubuntu runner, as its non-root `runner`, has two: the user's `(sd-pam)`, not
+      // dumpable, and `systemd --user`, with `CAP_WAKE_ALARM` permitted. Each kept every lock.
+      const sdPam = (fdOwner: number | Error) =>
+        check(
+          {
+            '/p': ['1'],
+            '/p/self/status': status({}),
+            '/p/1/fd': fail('EACCES'),
+            '/p/1/task': ['1'],
+            '/p/1/task/1/fd': fail('EACCES'),
+            '/p/1/task/1/stat': '1 ((sd-pam)) S 1',
+            '/p/1/status': status({}),
+          },
+          { '/p/1/fd': fdOwner },
+        );
+      // Not dumpable: `/proc/<pid>` stays the user's, its `fd` goes to root (or its user
+      // namespace's root). Left out; but not on an `fd` of the user's, nor one whose owner is
+      // unknown, nor where this user's uid can't be told.
+      expect(sdPam(0)).toBe(false);
+      expect(sdPam(65534)).toBe(false);
+      expect(sdPam(ME)).toBe(true);
+      expect(sdPam(fail('EACCES'))).toBe(true);
+      expect(
+        liveOpenCheck(
+          '/p',
+          fakeFd(
+            {
+              '/p': ['1'],
+              '/p/1/fd': fail('EACCES'),
+              '/p/1/task': fail('EACCES'),
+            },
+            { '/p/1/fd': 0 },
+          ),
+          null,
+          'linux',
+        )(LOCK),
+      ).toBe(true);
+      // A process whose `fd` lists but whose links can't be read (`EACCES`), for no reason but
+      // its credentials.
       const hidden = (theirs: string, mine = status({})) =>
         check({
           '/p': ['1', '2'],
@@ -1209,8 +1246,10 @@ describe("the empty read-only `config.lock` a crash leaves in the repo's git dir
       expect(hidden(status({ gid: [ME, ME, 118, ME] }))).toBe(false);
       expect(hidden(status({ uid: [0, ME, ME, ME] }))).toBe(false);
       expect(hidden(status({ uid: [ME, ME, 0, ME] }))).toBe(false);
-      // Permitted capabilities beyond this process's effective ones (file or ambient ones).
+      // Permitted capabilities beyond this process's effective ones (file or ambient ones;
+      // `systemd --user` on the runner: `CAP_WAKE_ALARM`).
       expect(hidden(status({ prm: '0000000000002000' }))).toBe(false);
+      expect(hidden(status({ prm: '0000000800000000' }))).toBe(false);
       // Its file-system ids alone differ: the kernel does not compare those, so it counts.
       expect(hidden(status({ gid: [ME, ME, ME, 118] }))).toBe(true);
       // The same ids and no capability more: unreadable for no reason the check can see, kept.

@@ -329,12 +329,13 @@ export function removeSandboxResidue(
  * git 2.43). What is left: a lock its holder has closed but not yet renamed or removed, one a tool
  * creates and opens only later (not git's way), one held by another user's process (root's, for
  * a user who is not root), whose open files this user can't read, one held by a process of this
- * user's that the kernel hides from this process likewise (other real, saved or group ids, or
- * permitted capabilities beyond this process's effective ones: `hiddenByCreds`; it still creates
- * files as this user), and one a process has open only under another name (a hard link; the
- * check `stat`s only fds whose link names a `config.lock`). Each such lock is also 0444 and empty
- * only under a `umask` with every write bit set or on a file system that forces modes. The other way, an fd of the user's whose link or file can't be read (`ESTALE`,
- * `EIO`) keeps the lock for as long as it stays open.
+ * user's that the kernel hides from this process likewise (not dumpable, other real, saved or
+ * group ids, or permitted capabilities beyond this process's effective ones: `hiddenByKernel`;
+ * it still creates files as this user), and one a process has open only under another name (a
+ * hard link; the check `stat`s only fds whose link names a `config.lock`). Each such lock is also
+ * 0444 and empty only under a `umask` with every write bit set or on a file system that forces
+ * modes. The other way, an fd of the user's whose link or file can't be read (`ESTALE`, `EIO`)
+ * keeps the lock for as long as it stays open.
  * Renamed aside and checked again there (the same file, still a lock by this rule) before it is
  * unlinked (`removeEmptyFile`). A crash between the two leaves an empty `.tacet-rm-<hex>` in
  * `gitDir`, and a lock that changed meanwhile while its name was taken again is kept as
@@ -444,8 +445,9 @@ function deadThread(fs: Pick<ProcReader, 'read'>, dir: string): boolean {
 
 /**
  * Whether a process that can't be read may be ignored: another user's (`stat` of `/proc/<pid>`,
- * which the kernel gives to root for a process that is not dumpable), or gone meanwhile. Never
- * where this process's uid can't be told (`uid` null).
+ * which the kernel gives to the process's effective uid, dumpable or not: only the entries inside
+ * it go to root for a process that is not dumpable), or gone meanwhile. Never where this
+ * process's uid can't be told (`uid` null).
  */
 function othersProcess(fs: Pick<ProcReader, 'owner'>, dir: string, uid: number | null): boolean {
   if (uid === null) return false;
@@ -680,6 +682,37 @@ export function hiddenByCreds(mine: ProcCreds | undefined, theirs: ProcCreds | u
 }
 
 /**
+ * Whether the kernel hides the open files of a process of this user's (`dir`, `/proc/<pid>`) from
+ * this process by design (#395): it is not dumpable, or `hiddenByCreds` says so (`mine`, this
+ * process's `ProcCreds`). A process that is not dumpable (`PR_SET_DUMPABLE` 0, or credentials
+ * changed without an exec, as `(sd-pam)` drops root's) is read only by a caller with
+ * `CAP_SYS_PTRACE`, and the kernel then gives the entries in its `/proc/<pid>` (`fd` among them)
+ * to root, or to its user namespace's root, while `/proc/<pid>` itself stays its effective uid's:
+ * so its `fd` owned by another uid than this user's tells it. Seen on GitHub's Ubuntu runner, as
+ * its non-root `runner`: `(sd-pam)` of the user's `systemd --user` (not dumpable) and that
+ * `systemd` (`CapPrm` holding `CAP_WAKE_ALARM`), each of which kept every lock until then. An exec
+ * makes a process dumpable again (where its real and effective ids agree), so a git command is
+ * never hidden this way unless `hiddenByCreds` says so; a program that takes the lock in its own
+ * process after making itself not dumpable is. For root the `fd` owner tells nothing (it stays
+ * root's either way). False where `uid` is null, or the owner can't be read and the credentials
+ * don't tell.
+ */
+export function hiddenByKernel(
+  fs: Pick<ProcReader, 'read' | 'owner'>,
+  dir: string,
+  uid: number | null,
+  mine: ProcCreds | undefined,
+): boolean {
+  if (uid === null) return false;
+  try {
+    if (fs.owner(join(dir, 'fd')) !== uid) return true;
+  } catch {
+    // Unknown: the credentials may still tell.
+  }
+  return hiddenByCreds(mine, procCreds(fs, dir));
+}
+
+/**
  * An `OpenCheck` over the live processes' open files (#395): each question walks every
  * `/proc/<pid>/fd/*`, reads each link's text (`readlink`, which the kernel answers from its own
  * record of the path and never asks the file's file system), and only for an fd whose text is the
@@ -697,17 +730,18 @@ export function hiddenByCreds(mine: ProcCreds | undefined, theirs: ProcCreds | u
  * lists a table that is not empty: threads with fd tables of their own (`clone` without
  * `CLONE_FILES`) are rare, and only that first table is read. One that has vanished, or whose
  * threads are all zombies, is left out, and so, as for `liveMountinfo`, is one that can't be read
- * and that another user owns (`hidepid`, or a process that is not dumpable, whose `/proc` entry
- * the kernel gives to root). So is one of this user's that the kernel hides from this process
- * for a reason its `status` shows (`hiddenByCreds`: a real or saved uid, or a real, effective or
- * saved gid, not this process's, or permitted capabilities beyond this process's effective ones,
- * while this process lacks `CAP_SYS_PTRACE`): without this, nothing was ever removed on GitHub's
- * Ubuntu runner, as its non-root `runner` (#395, CI). Such a process still creates files as this
- * user, so a git it runs (from an `sg` shell, say) could hold the lock: that is left to chance,
- * as for another user's. Any other process of this user's (`uid`; anyone's, when that can't be
- * told) that still exists but can't be read counts as holding it (an LSM's denial, say), as does
- * a `proc` that can't be listed. Off Linux, where there is no such `/proc`, everything counts as
- * open.
+ * and that another user owns (`hidepid`, say). So is one of this user's that the kernel hides
+ * from this process by design (`hiddenByKernel`): not dumpable (its `fd` given to root), or, while
+ * this process lacks `CAP_SYS_PTRACE`, with a real or saved uid, or a real, effective or saved
+ * gid, not this process's, or permitted capabilities beyond this process's effective ones
+ * (`hiddenByCreds`). Without this, nothing was ever removed on GitHub's Ubuntu runner, as its
+ * non-root `runner` (#395, CI: the user's `(sd-pam)` and `systemd --user`). Such a process still
+ * creates files as this user, so one could hold the lock: a git it runs with other ids (from an
+ * `sg` shell, say), or a program that takes the lock in its own process after making itself not
+ * dumpable. That is left to chance, as for another user's. Any other process of this user's
+ * (`uid`; anyone's, when that can't be told) that still exists but can't be read counts as
+ * holding it (an LSM's denial, say), as does a `proc` that can't be listed. Off Linux, where there
+ * is no such `/proc`, everything counts as open.
  */
 export function liveOpenCheck(
   proc = '/proc',
@@ -720,11 +754,11 @@ export function liveOpenCheck(
     const mine = procCreds(fs, join(proc, 'self'));
     const name = `/${basename(file.path)}`;
     /**
-     * Whether a process that can't be read may be left out: another user's, or one the kernel
-     * hides from this process for a reason its `status` shows (`hiddenByCreds`).
+     * Whether a process that can't be read may be left out: another user's, or one of this user's
+     * the kernel hides from this process by design (`hiddenByKernel`).
      */
     const ignorable = (at: string): boolean =>
-      othersProcess(fs, at, uid) || hiddenByCreds(mine, procCreds(fs, at));
+      othersProcess(fs, at, uid) || hiddenByKernel(fs, at, uid, mine);
     /** One fd table: holds the file, does not, lists no fd, gone, or not read. */
     const holds = (fdDir: string): 'yes' | 'no' | 'empty' | 'gone' | 'failed' => {
       let fds: string[];

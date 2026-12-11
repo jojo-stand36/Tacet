@@ -15,9 +15,12 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hiddenByCreds, liveOpenCheck, procCreds } from '../placeholders.js';
+import { hiddenByKernel, liveOpenCheck, procCreds } from '../placeholders.js';
 
-const NODE_READ = { read: (p: string) => readFileSync(p, 'utf8') };
+const NODE_READ = {
+  read: (p: string) => readFileSync(p, 'utf8'),
+  owner: (p: string) => statSync(p).uid,
+};
 
 /** A process of this user's whose open files this process can't read, as the check takes it. */
 export interface UnreadableProcess {
@@ -26,13 +29,14 @@ export interface UnreadableProcess {
   name: string;
   /** Its `Uid`, `Gid` and `CapPrm` lines from `status`, or what kept them from being read. */
   ids: string;
-  /** Left out, hidden by the kernel for its credentials (`hiddenByCreds`); else it counts. */
+  /** Left out, hidden by the kernel by design (`hiddenByKernel`); otherwise it counts. */
   hidden: boolean;
 }
 
 /**
  * The live processes of this user's (by the owner of `/proc/<pid>`) whose `fd` links this process
- * can't read, Linux only (empty elsewhere). Processes that go away meanwhile are left out.
+ * can't read, Linux only (empty elsewhere). Zombies, and processes that go away meanwhile, are
+ * left out.
  */
 export function unreadableProcesses(): UnreadableProcess[] {
   if (process.platform !== 'linux') return [];
@@ -59,15 +63,19 @@ export function unreadableProcesses(): UnreadableProcess[] {
     let name = '?';
     let ids: string;
     try {
+      const stat = readFileSync(join(at, 'stat'), 'utf8');
+      // A zombie holds nothing, and the check leaves it out.
+      if (/^[ZX]/.test(stat.slice(stat.lastIndexOf(')') + 1).trim())) continue;
       name = readFileSync(join(at, 'comm'), 'utf8').trim();
       const status = readFileSync(join(at, 'status'), 'utf8');
-      ids = (status.match(/^(Uid|Gid|CapPrm):.*$/gm) ?? [])
-        .map((l) => l.replace(/\s+/g, ' '))
-        .join(', ');
+      ids = [
+        ...(status.match(/^(Uid|Gid|CapPrm):.*$/gm) ?? []).map((l) => l.replace(/\s+/g, ' ')),
+        `fd owner: ${statSync(join(at, 'fd')).uid}`,
+      ].join(', ');
     } catch (err) {
       ids = `status unread: ${(err as NodeJS.ErrnoException).code ?? String(err)}`;
     }
-    out.push({ pid, name, ids, hidden: hiddenByCreds(mine, procCreds(NODE_READ, at)) });
+    out.push({ pid, name, ids, hidden: hiddenByKernel(NODE_READ, at, me ?? null, mine) });
   }
   return out;
 }
