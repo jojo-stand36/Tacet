@@ -29,6 +29,7 @@ import {
 } from './placeholders.js';
 import { sweepClaudeTmpdirs } from './private-tmp.js';
 import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messages-api.js';
+import { openCheckBlocker } from './testing/open-check-host.js';
 
 const onPath = (name: string) =>
   (process.env.PATH ?? '').split(delimiter).some((d) => {
@@ -306,7 +307,9 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
    * it, an empty `.git` in a plain cwd). The command it ran keeps running, and bubblewrap still
    * holds them as mount points: the adapter's close keeps them, and the private temp dir with its
    * record, so its protection stays; once the command is gone the sweep removes them by the #263
-   * rule. Linux only: the mount points are bubblewrap's.
+   * rule. Linux only: the mount points are bubblewrap's. In a linked worktree it also leaves an
+   * empty 0444 `config.lock` in the main repo's `.git`, which makes `git config` writes there fail
+   * until the sweep removes it (#395).
    */
   for (const kind of ['linked worktree', 'plain cwd'] as const) {
     it.runIf(process.platform === 'linux')(
@@ -318,8 +321,9 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
         const home = join(base, 'home');
         mkdirSync(home);
         let cwd: string;
+        const repo = join(base, 'repo');
+        const lock = join(repo, '.git', 'config.lock');
         if (kind === 'linked worktree') {
-          const repo = join(base, 'repo');
           mkdirSync(repo);
           const env = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' };
           const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, env, stdio: 'pipe' });
@@ -382,6 +386,17 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           const leftInCwd = killed.filter(inCwd).map((p) => join(base, p).slice(cwd.length + 1));
           expect(leftInCwd).toEqual(expect.arrayContaining([...SANDBOX_MOUNT_POINTS]));
           if (kind === 'plain cwd') expect(leftInCwd).toContain('.git');
+          // The main repo's `config.lock`, empty and read-only, held while the command runs (#395).
+          if (kind === 'linked worktree') {
+            expect(tree(base).get(join('repo', '.git', 'config.lock'))).toBe('file 0 444');
+            expect(liveMountCheck()(lock)).toBe(true);
+          }
+          /** Every `*.lock` under the main repo's `.git`, at any depth. */
+          const gitLocks = () =>
+            [...tree(base).keys()].filter(
+              (p) => p.startsWith(`repo${sep}.git${sep}`) && p.endsWith('.lock'),
+            );
+          console.log(`#395 ${kind}: locks in the main .git after the kill: ${gitLocks()}`);
           // The command still runs, under bubblewrap: its mount points are live.
           const held = processesIn(base);
           expect(held.length).toBeGreaterThan(0);
@@ -390,6 +405,7 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           h = undefined;
           // Close keeps what the command holds, and the private dir and its record for the sweep.
           for (const p of SANDBOX_MOUNT_POINTS) expect(existsSync(join(cwd, p)), p).toBe(true);
+          if (kind === 'linked worktree') expect(existsSync(lock)).toBe(true);
           const kept = readdirSync(short);
           expect(kept).toHaveLength(2);
           // The command ends; the host is taken for gone, so the next sweep removes the rest.
@@ -407,8 +423,27 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           // A pid that is certainly gone: a child that ran and was reaped.
           owner.host = spawnSync(process.execPath, ['-e', '']).pid as number;
           writeFileSync(record, JSON.stringify(owner));
+          // A host whose open-file check counts every such lock as open keeps it (and says why;
+          // never in CI on Linux, where `openCheckBlocker` throws).
+          const blocked = openCheckBlocker();
           expect(sweepClaudeTmpdirs(short, home)).toBe(1);
           expect(readdirSync(short)).toEqual([]);
+          // The accepted `.git` entries are filtered out below, so check the locks here: none is
+          // left anywhere in the main `.git` (#395).
+          if (blocked !== undefined && kind === 'linked worktree') {
+            console.error(`#395 the lock stays on this host: ${blocked}`);
+            expect(gitLocks()).toEqual([join('repo', '.git', 'config.lock')]);
+            rmSync(lock);
+          }
+          expect(gitLocks()).toEqual([]);
+          if (kind === 'linked worktree' && blocked === undefined) {
+            // The sweep removed the lock, so `git config` writes to the main repo work again.
+            expect(existsSync(lock)).toBe(false);
+            execFileSync('git', ['-C', repo, 'config', 'tacet.test', '1'], {
+              env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' },
+              stdio: 'pipe',
+            });
+          }
           const changed = [...tree(base)]
             .filter(([p, v]) => before.get(p) !== v)
             .map(([p]) => p)

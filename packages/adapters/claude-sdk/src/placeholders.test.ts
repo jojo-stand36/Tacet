@@ -1,12 +1,20 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
+  chmodSync,
+  chownSync,
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
+  readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,13 +24,18 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   ANCESTOR_PLACEHOLDERS,
   CHECKOUT_RESIDUE,
+  type FdReader,
+  gitCommonDir,
   HOME_PLACEHOLDERS,
   liveMountCheck,
   liveMountinfo,
+  liveOpenCheck,
   mainCheckout,
   mountPoints,
+  namesGoneWorktree,
   type ProcReader,
   placeholderSnapshot,
+  removeSandboxConfigLock,
   removeSandboxPlaceholders,
   removeSandboxResidue,
   residueDirs,
@@ -32,6 +45,7 @@ import {
   SANDBOX_ENV,
   SANDBOX_MOUNT_POINTS,
 } from './placeholders.js';
+import { openCheckBlocker, unreadableProcesses } from './testing/open-check-host.js';
 
 describe('sandbox placeholders (#263)', () => {
   let cwd: string;
@@ -823,5 +837,844 @@ describe('the residue record the crash sweep reads (#391)', () => {
       renameSync(`${dir}-real`, dir);
     }
     expect(residueFromRecord(rec, home)).toBeDefined();
+  });
+});
+
+describe("the empty read-only `config.lock` a crash leaves in the repo's git dir (#395)", () => {
+  let root: string;
+  let home: string;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-config-lock-')));
+    home = join(root, 'home');
+    mkdirSync(home);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const none = () => liveMountCheck(() => [''], 'linux');
+  /** No process has it open. */
+  const free = () => false;
+  /**
+   * Removes `lock` with the live open-file check (`remove`, returning what it removed), and
+   * expects it removed, unless this host's check counts every such lock as open
+   * (`openCheckBlocker`: off Linux, or an unreadable process of this user's it can't explain,
+   * never in CI on Linux, where it throws): then expects it kept, says why on stderr, and returns
+   * true.
+   */
+  const keptHere = (lock: string, remove: () => string[]): boolean => {
+    const blocked = openCheckBlocker();
+    const removed = remove();
+    if (blocked === undefined) {
+      expect(removed).toContain(lock);
+      return false;
+    }
+    if (process.platform === 'linux') console.error(`#395 the lock stays on this host: ${blocked}`);
+    expect(removed).not.toContain(lock);
+    expect(existsSync(lock)).toBe(true);
+    return true;
+  };
+  /** What bubblewrap leaves when Claude Code dies mid-command: an empty 0444 file. */
+  const leaveLock = (gitDir: string, content = '', mode = 0o444) => {
+    const lock = join(gitDir, 'config.lock');
+    writeFileSync(lock, content, { flag: 'wx' });
+    chmodSync(lock, mode);
+    return lock;
+  };
+
+  it("finds the repo's common git dir for a main checkout, a linked worktree and a separate one", () => {
+    const { repo, wt } = gitRepo(root);
+    expect(gitCommonDir(repo)).toBe(join(repo, '.git'));
+    expect(gitCommonDir(wt)).toBe(join(repo, '.git'));
+    const sep = join(root, 'sep');
+    const g = join(root, 'g');
+    mkdirSync(sep);
+    mkdirSync(g);
+    writeFileSync(join(sep, '.git'), 'gitdir: ../g\n');
+    expect(gitCommonDir(sep)).toBe(g);
+    expect(gitCommonDir(home)).toBeUndefined();
+  });
+
+  it('removes it after a crash in a linked worktree, and `git config` writes work again', () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    expect(r.configLockDir).toBe(join(repo, '.git'));
+    const lock = leaveLock(join(repo, '.git'));
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const config = () =>
+      execFileSync('git', ['-C', repo, 'config', 'tacet.test', '1'], { env, stdio: 'pipe' });
+    expect(config).toThrow();
+    if (keptHere(lock, () => removeSandboxResidue(r, none()).removed)) return;
+    expect(existsSync(lock)).toBe(false);
+    expect(config).not.toThrow();
+  });
+
+  it('removes it from a main checkout too', () => {
+    const { repo } = gitRepo(root);
+    const r = residueSnapshot(repo, home, 'linux');
+    const lock = leaveLock(join(repo, '.git'));
+    if (keptHere(lock, () => removeSandboxResidue(r, none()).removed)) return;
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('never removes, by mode and size, a lock git holds: one with content, one that is writable', () => {
+    const { repo, wt } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const r = residueSnapshot(wt, home, 'linux');
+    for (const [content, mode] of [
+      ['[core]\n', 0o444],
+      ['', 0o644],
+      ['', 0o600],
+      ['', 0o200],
+      ['', 0o464],
+      ['', 0o446],
+    ] as const) {
+      const lock = leaveLock(gitDir, content, mode);
+      expect(removeSandboxResidue(r, none()).removed, `${mode} ${content}`).toEqual([]);
+      expect(removeSandboxConfigLock(gitDir, none()), `${mode} ${content}`).toBe('kept');
+      expect(existsSync(lock)).toBe(true);
+      expect(lstatSync(lock).mode & 0o777).toBe(mode);
+      rmSync(lock);
+    }
+  });
+
+  it('never removes one a live git holds open, under the default umask or `umask 0222` (real git)', async (ctx) => {
+    // `git config -f <file>` takes `<file>.lock`, then opens `<file>` to read it: a FIFO with no
+    // writer blocks it there, holding its lock open and still empty.
+    if (process.platform !== 'linux') ctx.skip();
+    for (const mask of ['0022', '0222']) {
+      const dir = join(root, `fifo-${mask}`);
+      mkdirSync(dir);
+      try {
+        execFileSync('mkfifo', [join(dir, 'config')], { stdio: 'pipe' });
+      } catch {
+        ctx.skip();
+      }
+      const lock = join(dir, 'config.lock');
+      const git = spawn(
+        'sh',
+        ['-c', `umask ${mask} && exec git config -f "$1" tacet.test 1`, 'sh', join(dir, 'config')],
+        {
+          env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+          stdio: 'ignore',
+        },
+      );
+      const ended = new Promise<void>((done) => git.once('exit', () => done()));
+      try {
+        const until = Date.now() + 10_000;
+        while (!existsSync(lock) && git.exitCode === null && Date.now() < until) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        if (!existsSync(lock)) ctx.skip();
+        const st = lstatSync(lock);
+        expect(st.size).toBe(0);
+        // Under `umask 0222` mode and size alone would take it for the sandbox's.
+        if (mask === '0222') expect(st.mode & 0o777).toBe(0o444);
+        expect(removeSandboxConfigLock(dir, none()), mask).toBe('kept');
+        expect(liveOpenCheck()({ dev: st.dev, ino: st.ino, path: lock })).toBe(true);
+        expect(existsSync(lock)).toBe(true);
+      } finally {
+        // SIGTERM: git removes its own lock as it exits.
+        git.kill('SIGTERM');
+        await ended;
+      }
+      expect(existsSync(lock)).toBe(false);
+    }
+  });
+
+  it("keeps it while the repo's `config` has no write bit: git gives its lock that mode", () => {
+    const { repo } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const config = join(gitDir, 'config');
+    const lock = leaveLock(gitDir);
+    for (const mode of [0o444, 0o400, 0o555, 0o000]) {
+      chmodSync(config, mode);
+      // Kept before any process is asked about.
+      expect(
+        removeSandboxConfigLock(gitDir, none(), () => expect.fail('asked')),
+        `${mode}`,
+      ).toBe('kept');
+      expect(existsSync(lock)).toBe(true);
+    }
+    // Any write bit, or no `config` at all: the other rules decide.
+    chmodSync(config, 0o644);
+    expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('removed');
+    leaveLock(gitDir);
+    rmSync(config);
+    expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('removed');
+    // A link, by `lstat`: git takes its lock beside the link's target, not here.
+    writeFileSync(join(root, 'target'), '');
+    chmodSync(join(root, 'target'), 0o444);
+    symlinkSync(join(root, 'target'), config);
+    leaveLock(gitDir);
+    expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('removed');
+  });
+
+  it("keeps a live git's lock in a repo whose `config` has no write bit, under the normal umask (real git)", async (ctx) => {
+    // `git config` takes `config.lock` (0666 less the umask), reads `config`, then `chmod`s the
+    // lock to the config's mode before it writes it: `strace` delays the return of that `chmod`,
+    // holding git with its lock 0444 and empty.
+    if (process.platform !== 'linux') ctx.skip();
+    if (spawnSync('strace', ['-V'], { stdio: 'ignore' }).status !== 0) ctx.skip();
+    const { repo } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    chmodSync(join(gitDir, 'config'), 0o444);
+    const lock = join(gitDir, 'config.lock');
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const chmods = '/^(chmod|fchmodat2?)$';
+    const git = spawn(
+      'strace',
+      [
+        '-qq',
+        '-o',
+        '/dev/null',
+        '-e',
+        `trace=${chmods}`,
+        '-e',
+        `inject=${chmods}:delay_exit=2000000`,
+        'git',
+        '-C',
+        repo,
+        'config',
+        'tacet.test',
+        '1',
+      ],
+      { env, stdio: 'ignore' },
+    );
+    const ended = new Promise<void>((done) => git.once('exit', () => done()));
+    const held = () => {
+      try {
+        return (lstatSync(lock).mode & 0o777) === 0o444;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      const until = Date.now() + 10_000;
+      while (!held() && git.exitCode === null && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      // No `strace` that may trace here (ptrace denied, say): nothing to see.
+      if (!held()) ctx.skip();
+      expect(lstatSync(lock).size).toBe(0);
+      // Mode and size alone would take it for the sandbox's, and so would an open-file check
+      // that can't see git: the `config` rule keeps it by itself.
+      expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('kept');
+      expect(removeSandboxConfigLock(gitDir, none())).toBe('kept');
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      await ended;
+    }
+    expect(existsSync(lock)).toBe(false);
+    expect(execFileSync('git', ['-C', repo, 'config', 'tacet.test'], { env }).toString()).toBe(
+      '1\n',
+    );
+  }, 20_000);
+
+  it('keeps one that some process has open, or when that cannot be told', () => {
+    const { repo } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const lock = leaveLock(gitDir);
+    const id = lstatSync(lock);
+    const asked: number[] = [];
+    expect(
+      removeSandboxConfigLock(gitDir, none(), (f) => {
+        asked.push(f.ino);
+        return true;
+      }),
+    ).toBe('kept');
+    expect(asked).toEqual([id.ino]);
+    expect(
+      removeSandboxConfigLock(gitDir, none(), () => {
+        throw new Error('no /proc');
+      }),
+    ).toBe('kept');
+    expect(existsSync(lock)).toBe(true);
+    // Only asked when it is a candidate: a writable lock never walks `/proc`.
+    chmodSync(lock, 0o644);
+    expect(removeSandboxConfigLock(gitDir, none(), () => expect.fail('asked'))).toBe('kept');
+    chmodSync(lock, 0o444);
+    expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('removed');
+  });
+
+  it("never removes another user's, nor one when this user's uid can't be told", () => {
+    const { repo } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const lock = leaveLock(gitDir);
+    const me = lstatSync(lock).uid;
+    expect(removeSandboxConfigLock(gitDir, none(), free, me + 1)).toBe('kept');
+    expect(removeSandboxConfigLock(gitDir, none(), free, null)).toBe('kept');
+    expect(existsSync(lock)).toBe(true);
+    if (process.getuid?.() === 0) {
+      chownSync(lock, 12345, 12345);
+      expect(removeSandboxConfigLock(gitDir, none(), free)).toBe('kept');
+      expect(existsSync(lock)).toBe(true);
+    }
+  });
+
+  describe('the open-file check, over every live process', () => {
+    const fail = (code: string) => Object.assign(new Error(code), { code });
+    const ME = 1000;
+    /** A `/proc/<pid>/status` text: its ids (all four the same unless given) and capability sets. */
+    const status = (o: {
+      uid?: number | number[];
+      gid?: number | number[];
+      prm?: string;
+      eff?: string;
+    }) => {
+      const four = (v: number | number[] | undefined, d: number) =>
+        (Array.isArray(v) ? v : [v ?? d, v ?? d, v ?? d, v ?? d]).join('\t');
+      return [
+        'Name:\tx',
+        `Uid:\t${four(o.uid, ME)}`,
+        `Gid:\t${four(o.gid, ME)}`,
+        `CapPrm:\t${o.prm ?? '0000000000000000'}`,
+        `CapEff:\t${o.eff ?? '0000000000000000'}`,
+        '',
+      ].join('\n');
+    };
+    const LOCK = { dev: 7, ino: 42, path: '/r/.git/config.lock' };
+    const OTHER = { dev: 7, ino: 43 };
+    type Fd = { dev: number; ino: number; link?: string | Error; stat?: Error };
+    type Entry = string[] | Fd | string | Error;
+    /**
+     * A `/p` holding `entries`: a list for a directory, text for a file, an id for an fd (whose
+     * link names the lock's path unless `link` says otherwise, and whose `stat` throws `stat`).
+     * Owners by path (this user's by default); `stated` collects the fds `stat`ed.
+     */
+    const fakeFd = (
+      entries: Record<string, Entry>,
+      owners: Record<string, number | Error> = {},
+      stated: string[] = [],
+    ): FdReader => {
+      const get = (p: string) => {
+        const e = entries[p];
+        if (e === undefined) throw fail('ENOENT');
+        if (e instanceof Error) throw e;
+        return e;
+      };
+      return {
+        list: (p) => {
+          const v = get(p);
+          if (!Array.isArray(v)) throw fail('ENOTDIR');
+          return v;
+        },
+        read: (p) => {
+          const v = get(p);
+          if (typeof v !== 'string') throw fail('EISDIR');
+          return v;
+        },
+        owner: (p) => {
+          const o = owners[p];
+          if (o instanceof Error) throw o;
+          return o ?? ME;
+        },
+        link: (p) => {
+          const v = get(p);
+          if (Array.isArray(v) || typeof v === 'string') throw fail('EINVAL');
+          if (v.link instanceof Error) throw v.link;
+          return v.link ?? LOCK.path;
+        },
+        id: (p) => {
+          const v = get(p);
+          if (Array.isArray(v) || typeof v === 'string') throw fail('EINVAL');
+          stated.push(p);
+          if (v.stat) throw v.stat;
+          return { dev: v.dev, ino: v.ino };
+        },
+      };
+    };
+    const check = (
+      entries: Record<string, Entry>,
+      owners?: Record<string, number | Error>,
+      uid: number | null = ME,
+    ) => liveOpenCheck('/p', fakeFd(entries, owners), uid, 'linux')(LOCK);
+
+    it('finds a process that has it open, and none where none has', () => {
+      const base = {
+        '/p': ['self', '1', '2'],
+        '/p/1/fd': ['0', '3'],
+        '/p/1/fd/0': OTHER,
+        '/p/1/fd/3': OTHER,
+      };
+      expect(check({ ...base, '/p/2/fd': ['5'], '/p/2/fd/5': LOCK })).toBe(true);
+      expect(check({ ...base, '/p/2/fd': ['5'], '/p/2/fd/5': OTHER })).toBe(false);
+      // An fd closed meanwhile, and a process gone meanwhile, are left out.
+      expect(check({ ...base, '/p/2/fd': ['5'], '/p/2/fd/5': fail('ENOENT') })).toBe(false);
+      expect(check({ '/p': ['1'], '/p/1/fd': fail('ENOENT'), '/p/1/task': fail('ENOENT') })).toBe(
+        false,
+      );
+    });
+
+    it("reads a process through its threads, and keeps it for one of this user's it can't read", () => {
+      const denied = { '/p': ['1'], '/p/1/fd': fail('EACCES'), '/p/1/task': ['1', '2'] };
+      const thread = (t: string, state: string) => ({
+        [`/p/1/task/${t}/fd`]: fail('EACCES'),
+        [`/p/1/task/${t}/stat`]: `${t} (a) ${state} 1`,
+      });
+      // A thread that reads: by its table.
+      expect(
+        check({
+          ...denied,
+          ...thread('1', 'Z'),
+          '/p/1/task/2/fd': ['3'],
+          '/p/1/task/2/fd/3': LOCK,
+        }),
+      ).toBe(true);
+      expect(
+        check({
+          ...denied,
+          ...thread('1', 'Z'),
+          '/p/1/task/2/fd': ['3'],
+          '/p/1/task/2/fd/3': OTHER,
+        }),
+      ).toBe(false);
+      // Every thread a zombie: it holds nothing.
+      expect(check({ ...denied, ...thread('1', 'Z'), ...thread('2', 'X') })).toBe(false);
+      // A live thread of this user's that can't be read: unknown, kept.
+      expect(check({ ...denied, ...thread('1', 'Z'), ...thread('2', 'S') })).toBe(true);
+      // Another user's (or root's, for one that is not dumpable): left out.
+      expect(check({ ...denied, ...thread('1', 'S'), ...thread('2', 'S') }, { '/p/1': 0 })).toBe(
+        false,
+      );
+      // For root, one with permitted capabilities beyond root's effective ones (the kernel hides
+      // its open files as another user's); only root's effective set counts, not its permitted.
+      const capped = (theirs: string) => ({
+        ...denied,
+        ...thread('1', 'S'),
+        ...thread('2', 'S'),
+        '/p/self/status': status({ uid: 0, prm: '000001ffffffffff', eff: '000001fffef7ffff' }),
+        '/p/1/status': status({ uid: 0, prm: theirs }),
+      });
+      const owned = { '/p/1': 0, '/p/1/fd': 0 };
+      expect(check(capped('000001ffffffffff'), owned, 0)).toBe(false);
+      expect(check(capped('000001fffef7ffff'), owned, 0)).toBe(true);
+      expect(check(capped('0000000000000000'), owned, 0)).toBe(true);
+      expect(
+        check({ ...capped('000001ffffffffff'), '/p/self/status': fail('EACCES') }, owned, 0),
+      ).toBe(true);
+      expect(
+        check({ ...capped('000001ffffffffff'), '/p/1/status': fail('EACCES') }, owned, 0),
+      ).toBe(true);
+      // Threads that can't be listed: kept for this user's, left out for another's.
+      expect(check({ '/p': ['1'], '/p/1/fd': fail('EACCES'), '/p/1/task': fail('EACCES') })).toBe(
+        true,
+      );
+      expect(
+        check(
+          { '/p': ['1'], '/p/1/fd': fail('EACCES'), '/p/1/task': fail('EACCES') },
+          { '/p/1': 0 },
+        ),
+      ).toBe(false);
+      // An fd that can't be read: the table is unread.
+      expect(
+        check({
+          '/p': ['1'],
+          '/p/1/fd': ['3'],
+          '/p/1/fd/3': fail('EACCES'),
+          '/p/1/task': fail('EACCES'),
+        }),
+      ).toBe(true);
+    });
+
+    it("leaves out one of this user's the kernel hides by design (GitHub's runner)", () => {
+      // GitHub's Ubuntu runner, as its non-root `runner`, has two: the user's `(sd-pam)`, not
+      // dumpable, and `systemd --user`, with `CAP_WAKE_ALARM` permitted. Each kept every lock.
+      const sdPam = (fdOwner: number | Error, theirs = status({}), mine = status({})) =>
+        check(
+          {
+            '/p': ['1'],
+            '/p/self/status': mine,
+            '/p/1/fd': fail('EACCES'),
+            '/p/1/task': ['1'],
+            '/p/1/task/1/fd': fail('EACCES'),
+            '/p/1/task/1/stat': '1 ((sd-pam)) S 1',
+            '/p/1/status': theirs,
+          },
+          { '/p/1/fd': fdOwner },
+        );
+      // Not dumpable: `/proc/<pid>` stays the user's, its `fd` goes to root (or its user
+      // namespace's root). Left out; but not on an `fd` of the user's, nor one whose owner is
+      // unknown, nor where this user's uid can't be told.
+      expect(sdPam(0)).toBe(false);
+      expect(sdPam(65534)).toBe(false);
+      expect(sdPam(ME)).toBe(true);
+      expect(sdPam(fail('EACCES'))).toBe(true);
+      // The owner alone tells it, even where its `status` reads but its ids don't parse (fewer
+      // than four fields), so the credentials can't.
+      expect(sdPam(0, 'Name:\tx\nUid:\t1000\t1000\nGid:\t1000\nCapPrm:\t0\nCapEff:\t0\n')).toBe(
+        false,
+      );
+      expect(sdPam(ME, 'Name:\tx\nUid:\t1000\t1000\nGid:\t1000\nCapPrm:\t0\nCapEff:\t0\n')).toBe(
+        true,
+      );
+      // With `CAP_SYS_PTRACE` this process may read one that is not dumpable: one it still can't
+      // read is not explained, so it counts, whoever owns its `fd`.
+      const ptrace = status({ eff: '0000000000080000' });
+      expect(sdPam(0, status({}), ptrace)).toBe(true);
+      expect(sdPam(65534, status({ gid: 118 }), ptrace)).toBe(true);
+      expect(
+        liveOpenCheck(
+          '/p',
+          fakeFd(
+            {
+              '/p': ['1'],
+              '/p/1/fd': fail('EACCES'),
+              '/p/1/task': fail('EACCES'),
+            },
+            { '/p/1/fd': 0 },
+          ),
+          null,
+          'linux',
+        )(LOCK),
+      ).toBe(true);
+      // A process whose `fd` lists but whose links can't be read (`EACCES`), for no reason but
+      // its credentials.
+      const hidden = (theirs: string, mine = status({})) =>
+        check({
+          '/p': ['1', '2'],
+          '/p/self/status': mine,
+          '/p/1/fd': ['0', '3'],
+          '/p/1/fd/0': { ...OTHER, link: fail('EACCES') },
+          '/p/1/fd/3': { ...OTHER, link: fail('EACCES') },
+          '/p/1/task': ['1'],
+          '/p/1/task/1/fd': ['0', '3'],
+          '/p/1/task/1/fd/0': { ...OTHER, link: fail('EACCES') },
+          '/p/1/task/1/fd/3': { ...OTHER, link: fail('EACCES') },
+          '/p/1/task/1/stat': '1 (a) S 1',
+          '/p/1/status': theirs,
+          '/p/2/fd': ['5'],
+          '/p/2/fd/5': OTHER,
+        });
+      // Another group (real, effective or saved), another real or saved uid: hidden, left out.
+      expect(hidden(status({ gid: 118 }))).toBe(false);
+      expect(hidden(status({ gid: [ME, ME, 118, ME] }))).toBe(false);
+      expect(hidden(status({ uid: [0, ME, ME, ME] }))).toBe(false);
+      expect(hidden(status({ uid: [ME, ME, 0, ME] }))).toBe(false);
+      // Permitted capabilities beyond this process's effective ones (file or ambient ones;
+      // `systemd --user` on the runner: `CAP_WAKE_ALARM`).
+      expect(hidden(status({ prm: '0000000000002000' }))).toBe(false);
+      expect(hidden(status({ prm: '0000000800000000' }))).toBe(false);
+      // Its file-system ids alone differ: the kernel does not compare those, so it counts.
+      expect(hidden(status({ gid: [ME, ME, ME, 118] }))).toBe(true);
+      // The same ids and no capability more: unreadable for no reason the check can see, kept.
+      expect(hidden(status({}))).toBe(true);
+      expect(hidden(status({ prm: '0000000000002000' }), status({ eff: '0000000000002000' }))).toBe(
+        true,
+      );
+      // With `CAP_SYS_PTRACE` this process may read any: one it still can't read counts.
+      expect(hidden(status({ gid: 118 }), status({ eff: '0000000000080000' }))).toBe(true);
+      // Either `status` unread or garbled: it counts.
+      expect(hidden(status({ gid: 118 }), 'Name:\tnode\n')).toBe(true);
+      expect(hidden('Name:\tx\nUid:\t1000\n')).toBe(true);
+      // And it still counts when it has the lock open in a table that reads.
+      expect(
+        check({
+          '/p': ['1'],
+          '/p/self/status': status({}),
+          '/p/1/fd': ['3'],
+          '/p/1/fd/3': LOCK,
+          '/p/1/status': status({ gid: 118 }),
+        }),
+      ).toBe(true);
+    });
+
+    it('stats only an fd whose link names a file of its name, so no other file system is asked', () => {
+      const stated: string[] = [];
+      const at = (fds: Record<string, Fd>) =>
+        liveOpenCheck(
+          '/p',
+          fakeFd(
+            {
+              '/p': ['1'],
+              '/p/1/fd': Object.keys(fds),
+              ...Object.fromEntries(Object.entries(fds).map(([n, v]) => [`/p/1/fd/${n}`, v])),
+            },
+            {},
+            stated,
+          ),
+          ME,
+          'linux',
+        )(LOCK);
+      // Another file (say on a hung NFS mount), a socket, a pipe: never `stat`ed.
+      const hung = { ...LOCK, link: '/mnt/nfs/file', stat: fail('EIO') };
+      expect(
+        at({
+          '0': hung,
+          '1': { ...OTHER, link: 'socket:[123]' },
+          '2': { ...OTHER, link: 'pipe:[9]' },
+          '3': { ...OTHER, link: '/r/.git/config.lock.bak' },
+        }),
+      ).toBe(false);
+      expect(stated).toEqual([]);
+      // Its own path, or the name alone (a sandbox's mount namespace names the path its way).
+      expect(at({ '0': hung, '3': LOCK })).toBe(true);
+      expect(at({ '4': { ...LOCK, link: '/newroot/r/.git/config.lock' } })).toBe(true);
+      expect(at({ '4': { ...OTHER, link: '/other/.git/config.lock' } })).toBe(false);
+      expect(stated).toEqual(['/p/1/fd/3', '/p/1/fd/4', '/p/1/fd/4']);
+      // Closed between the listing and the read: left out.
+      expect(at({ '5': { ...LOCK, link: fail('ENOENT') } })).toBe(false);
+    });
+
+    it("keeps it while one of this user's has an fd of its name whose link or file can't be read", () => {
+      const one = (fd: Fd, owners?: Record<string, number | Error>) =>
+        check(
+          {
+            '/p': ['1'],
+            '/p/1/fd': ['3'],
+            '/p/1/fd/3': fd,
+            '/p/1/task': ['1'],
+            '/p/1/task/1/fd': ['3'],
+            '/p/1/task/1/fd/3': fd,
+            '/p/1/task/1/stat': '1 (a) S 1',
+          },
+          owners,
+        );
+      for (const code of ['ESTALE', 'EIO', 'EACCES']) {
+        expect(one({ ...OTHER, stat: fail(code) }), code).toBe(true);
+        expect(one({ ...OTHER, link: fail(code) }), code).toBe(true);
+        expect(one({ ...OTHER, stat: fail(code) }, { '/p/1': 0 }), code).toBe(false);
+      }
+    });
+
+    it('reads an empty `fd` through the threads (root sees one once the main thread exits)', () => {
+      const leaderGone = {
+        '/p': ['1'],
+        '/p/1/fd': [],
+        '/p/1/task': ['1', '2'],
+        '/p/1/task/1/fd': [],
+        '/p/1/task/1/stat': '1 (a) Z 1',
+      };
+      expect(check({ ...leaderGone, '/p/1/task/2/fd': ['3'], '/p/1/task/2/fd/3': LOCK })).toBe(
+        true,
+      );
+      expect(check({ ...leaderGone, '/p/1/task/2/fd': ['3'], '/p/1/task/2/fd/3': OTHER })).toBe(
+        false,
+      );
+      // No fd anywhere: it holds nothing.
+      expect(check({ ...leaderGone, '/p/1/task/2/fd': [] })).toBe(false);
+      // A live thread that can't be read: kept for this user's, left out for another's.
+      const denied = {
+        ...leaderGone,
+        '/p/1/task/2/fd': fail('EACCES'),
+        '/p/1/task/2/stat': '2 (a) S 1',
+      };
+      expect(check(denied)).toBe(true);
+      expect(check(denied, { '/p/1': 0 })).toBe(false);
+      // Threads that can't be listed: unknown, as for an `fd` that can't be listed.
+      expect(check({ '/p': ['1'], '/p/1/fd': [], '/p/1/task': fail('EACCES') })).toBe(true);
+      expect(check({ '/p': ['1'], '/p/1/fd': [], '/p/1/task': fail('ENOENT') })).toBe(false);
+    });
+
+    it('reads only the first thread table that is not empty (separate fd tables are rare)', () => {
+      const own = {
+        '/p': ['1'],
+        '/p/1/fd': fail('EACCES'),
+        '/p/1/task': ['1', '2'],
+        '/p/1/task/1/fd': ['3'],
+        '/p/1/task/2/fd': ['4'],
+      };
+      expect(check({ ...own, '/p/1/task/1/fd/3': OTHER, '/p/1/task/2/fd/4': LOCK })).toBe(false);
+      expect(check({ ...own, '/p/1/task/1/fd/3': LOCK, '/p/1/task/2/fd/4': OTHER })).toBe(true);
+    });
+
+    it("counts everything as open where `/proc` can't be listed, or off Linux", () => {
+      expect(check({})).toBe(true);
+      expect(liveOpenCheck('/p', fakeFd({ '/p': [] }), ME, 'darwin')(LOCK)).toBe(true);
+    });
+
+    it('reads the real `/proc`: this process has its own open file open', () => {
+      if (process.platform !== 'linux') return;
+      const file = join(root, 'config.lock');
+      writeFileSync(file, '');
+      const st = lstatSync(file);
+      const id = { dev: st.dev, ino: st.ino, path: file };
+      // The real `/proc`, listing only this process: another process of this user's on the host
+      // that can't be read would otherwise count as holding it.
+      const self: FdReader = {
+        list: (p) => (p === '/proc' ? [String(process.pid)] : readdirSync(p)),
+        read: (p) => readFileSync(p, 'utf8'),
+        link: (p) => readlinkSync(p),
+        owner: (p) => statSync(p).uid,
+        id: (p) => {
+          const s = statSync(p);
+          return { dev: s.dev, ino: s.ino };
+        },
+      };
+      expect(liveOpenCheck('/proc', self)(id)).toBe(false);
+      // What the check finds on this host that it can't read, and how it takes each: a record
+      // in the test log of what a host such as GitHub's runner has (#395).
+      const unread = unreadableProcesses();
+      if (unread.length > 0) {
+        console.log(
+          `#395 unreadable processes of this user's: ${unread
+            .map((p) => `${p.pid} ${p.name} [${p.ids}] ${p.hidden ? 'left out' : 'counts'}`)
+            .join('; ')}`,
+        );
+      }
+      const fd = openSync(file, 'r');
+      try {
+        expect(liveOpenCheck('/proc', self)(id)).toBe(true);
+        // Every process: more can only hold it.
+        expect(liveOpenCheck()(id)).toBe(true);
+      } finally {
+        closeSync(fd);
+      }
+    });
+  });
+
+  describe('once the checkout is gone', () => {
+    const json = (o: unknown) => JSON.parse(JSON.stringify(o)) as unknown;
+
+    it('removes the lock while the repo still lists the worktree', () => {
+      const { repo, wt } = gitRepo(root);
+      const gitDir = join(repo, '.git');
+      const rec = residueRecord(residueSnapshot(wt, home, 'linux'));
+      const lock = leaveLock(gitDir);
+      rmSync(wt, { recursive: true, force: true });
+      expect(namesGoneWorktree(gitDir, wt)).toBe(true);
+      const r = residueFromRecord(json(rec), home);
+      expect(r).toEqual({ cwd: wt, before: new Set(), configLockDir: gitDir });
+      if (!r) return;
+      expect(removeSandboxResidue(r, none(), undefined, free)).toEqual({
+        removed: [lock],
+        skipped: [],
+      });
+      expect(existsSync(lock)).toBe(false);
+      // Still under the record's HOME rule.
+      expect(residueFromRecord(json(rec), join(root, 'elsewhere'))).toBeUndefined();
+    });
+
+    it('leaves it where the repo no longer lists the worktree, or does not look like one', () => {
+      const { repo, wt } = gitRepo(root);
+      const gitDir = join(repo, '.git');
+      const rec = residueRecord(residueSnapshot(wt, home, 'linux'));
+      leaveLock(gitDir);
+      rmSync(wt, { recursive: true, force: true });
+      // Another checkout's entry does not stand for this one.
+      expect(namesGoneWorktree(gitDir, join(root, 'wts', 'other'))).toBe(false);
+      // A dir that is not a git common dir, though it names the worktree.
+      const fake = join(root, 'fake');
+      mkdirSync(join(fake, 'worktrees', 'wt'), { recursive: true });
+      writeFileSync(join(fake, 'worktrees', 'wt', 'gitdir'), `${join(wt, '.git')}\n`);
+      expect(namesGoneWorktree(fake, wt)).toBe(false);
+      writeFileSync(join(fake, 'HEAD'), 'ref: refs/heads/main\n');
+      mkdirSync(join(fake, 'refs'));
+      expect(namesGoneWorktree(fake, wt)).toBe(false);
+      mkdirSync(join(fake, 'objects'));
+      expect(namesGoneWorktree(fake, wt)).toBe(true);
+      // `git worktree prune` (and `git worktree remove`) take the entry away: the gap.
+      execFileSync('git', ['-C', repo, 'worktree', 'prune'], {
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+        stdio: 'pipe',
+      });
+      expect(namesGoneWorktree(gitDir, wt)).toBe(false);
+      expect(residueFromRecord(json(rec), home)).toBeUndefined();
+      expect(existsSync(join(gitDir, 'config.lock'))).toBe(true);
+      // A record with no lock dir, for a gone checkout: not a record.
+      expect(residueFromRecord(json({ ...rec, configLockDir: undefined }), home)).toBeUndefined();
+    });
+
+    it('takes nothing from a main checkout that is gone, its `.git` with it', () => {
+      const { repo } = gitRepo(root);
+      const rec = residueRecord(residueSnapshot(repo, home, 'linux'));
+      rmSync(repo, { recursive: true, force: true });
+      expect(residueFromRecord(json(rec), home)).toBeUndefined();
+    });
+  });
+
+  it('never removes one that was there when the session started', () => {
+    const { repo, wt } = gitRepo(root);
+    const lock = leaveLock(join(repo, '.git'));
+    const r = residueSnapshot(wt, home, 'linux');
+    expect(r.configLockDir).toBeUndefined();
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('never removes a link, nor a directory, by that name', () => {
+    const { repo, wt } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const r = residueSnapshot(wt, home, 'linux');
+    const target = join(root, 'target');
+    writeFileSync(target, '');
+    chmodSync(target, 0o444);
+    symlinkSync(target, join(gitDir, 'config.lock'));
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(lstatSync(join(gitDir, 'config.lock')).isSymbolicLink()).toBe(true);
+    expect(existsSync(target)).toBe(true);
+    rmSync(join(gitDir, 'config.lock'));
+    mkdirSync(join(gitDir, 'config.lock'));
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(existsSync(join(gitDir, 'config.lock'))).toBe(true);
+  });
+
+  it('keeps one a live command holds as a mount point, and removes it on a later try', () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    const lock = leaveLock(join(repo, '.git'));
+    const held = liveMountCheck(
+      () => [`41 1 0:5 /null ${lock} ro,nosuid shared:2 - devtmpfs udev rw`],
+      'linux',
+    );
+    const first = removeSandboxResidue(r, held);
+    expect(first.skipped).toEqual([lock]);
+    expect(first.removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+    // A check that can't tell keeps it too.
+    expect(
+      removeSandboxConfigLock(
+        join(repo, '.git'),
+        liveMountCheck(() => [], 'linux'),
+      ),
+    ).toBe('held');
+    // The retry of what was held, once the command has ended.
+    const later = removeSandboxResidue(r, none(), new Set(first.skipped), free);
+    expect(later).toEqual({ removed: [lock], skipped: [] });
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('is not retried for an earlier try that kept other entries only', () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    const lock = leaveLock(join(repo, '.git'));
+    expect(removeSandboxResidue(r, none(), new Set(['.vscode'])).removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('touches nothing in a git dir that became a symlink', () => {
+    const { repo, wt } = gitRepo(root);
+    const gitDir = join(repo, '.git');
+    const r = residueSnapshot(wt, home, 'linux');
+    renameSync(gitDir, `${gitDir}-real`);
+    symlinkSync(`${gitDir}-real`, gitDir);
+    const lock = leaveLock(`${gitDir}-real`);
+    expect(removeSandboxResidue(r, none()).removed).toEqual([]);
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it('records nothing off Linux, nor outside a repo', () => {
+    const { wt } = gitRepo(root);
+    expect(residueSnapshot(wt, home, 'darwin').configLockDir).toBeUndefined();
+    expect(residueSnapshot(home, undefined, 'linux').configLockDir).toBeUndefined();
+  });
+
+  it("reads back from the record only as the checkout's own common git dir", () => {
+    const { repo, wt } = gitRepo(root);
+    const r = residueSnapshot(wt, home, 'linux');
+    const json = (o: unknown) => JSON.parse(JSON.stringify(o)) as unknown;
+    const rec = residueRecord(r);
+    expect(rec.configLockDir).toBe(join(repo, '.git'));
+    expect(residueFromRecord(json(rec), home)).toEqual(r);
+    // A forged record naming another repo's git dir: ignored, so its lock is never touched.
+    const other = join(root, 'other');
+    mkdirSync(join(other, '.git'), { recursive: true });
+    const lock = leaveLock(join(other, '.git'));
+    const forged = residueFromRecord(json({ ...rec, configLockDir: join(other, '.git') }), home);
+    expect(forged).toBeDefined();
+    expect(forged?.configLockDir).toBeUndefined();
+    if (forged) removeSandboxResidue(forged, none());
+    expect(existsSync(lock)).toBe(true);
+    // Not a string, or not absolute: not a record.
+    expect(residueFromRecord(json({ ...rec, configLockDir: 1 }), home)).toBeUndefined();
+    expect(residueFromRecord(json({ ...rec, configLockDir: 'repo/.git' }), home)).toBeUndefined();
   });
 });
