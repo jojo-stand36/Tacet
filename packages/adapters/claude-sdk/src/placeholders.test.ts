@@ -1,15 +1,36 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  ANCESTOR_PLACEHOLDERS,
+  CHECKOUT_RESIDUE,
   HOME_PLACEHOLDERS,
+  liveMountCheck,
+  liveMountinfo,
+  mainCheckout,
+  mountPoints,
+  type ProcReader,
   placeholderSnapshot,
   removeSandboxPlaceholders,
   removeSandboxResidue,
+  residueDirs,
+  residueFromRecord,
+  residueRecord,
   residueSnapshot,
   SANDBOX_ENV,
-  SANDBOX_PLACEHOLDERS,
+  SANDBOX_MOUNT_POINTS,
 } from './placeholders.js';
 
 describe('sandbox placeholders (#263)', () => {
@@ -19,14 +40,18 @@ describe('sandbox placeholders (#263)', () => {
   });
   afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
-  /** What Claude Code's Linux sandbox leaves: an empty entry for every protected path missing. */
+  /**
+   * What Claude Code's Linux sandbox leaves: an empty entry for every protected path missing, and
+   * the 0-byte mount points of a session that died mid-command (#391).
+   */
   const sandbox = () => {
-    for (const p of [...SANDBOX_PLACEHOLDERS].reverse()) {
+    for (const p of [...CHECKOUT_RESIDUE].reverse()) {
       // As observed on 2.1.319: these are empty directories, the rest empty files.
       const dir = [
         '.claude',
         '.claude/agents',
         '.claude/commands',
+        '.claude/.cc-writes',
         'node_modules',
         'node_modules/.bin',
       ].includes(p);
@@ -45,6 +70,46 @@ describe('sandbox placeholders (#263)', () => {
     sandbox();
     removeSandboxPlaceholders(cwd, before);
     expect(readdirSync(cwd)).toEqual(['src.ts']);
+  });
+
+  it('covers the mount points a session that died mid-command leaves (#391)', () => {
+    // As seen live on 2.1.319 after a SIGKILL mid-command in a linked worktree.
+    expect([...SANDBOX_MOUNT_POINTS].sort()).toEqual(
+      [
+        '.bash_profile',
+        '.bashrc',
+        '.gitconfig',
+        '.github',
+        '.idea',
+        '.mcp.json',
+        '.profile',
+        '.ripgreprc',
+        '.vscode',
+        '.zprofile',
+        '.zshrc',
+        'scripts',
+      ].sort(),
+    );
+    for (const p of SANDBOX_MOUNT_POINTS) expect(CHECKOUT_RESIDUE).toContain(p);
+    // Children before their parents, so a parent emptied by the removal goes too.
+    for (const list of [CHECKOUT_RESIDUE, ANCESTOR_PLACEHOLDERS, HOME_PLACEHOLDERS]) {
+      list.forEach((p, i) => {
+        expect(
+          list.slice(i + 1).some((q) => q.startsWith(`${p}/`)),
+          p,
+        ).toBe(false);
+      });
+    }
+  });
+
+  it('keeps a mount-point name the checkout had, or that has content (#391)', () => {
+    mkdirSync(join(cwd, 'scripts'));
+    writeFileSync(join(cwd, '.mcp.json'), '');
+    const before = placeholderSnapshot(cwd);
+    sandbox();
+    writeFileSync(join(cwd, '.vscode'), '{}');
+    removeSandboxPlaceholders(cwd, before);
+    expect(readdirSync(cwd).sort()).toEqual(['.mcp.json', '.vscode', 'scripts']);
   });
 
   it('keeps what existed before, has content, or is a link, and new entries inside it', () => {
@@ -98,6 +163,8 @@ describe("sandbox residue in the user's HOME (#263)", () => {
 
   const DIRS = new Set([
     '.npm',
+    '.local',
+    '.claude/bridge-spawn',
     '.claude/ssh',
     '.claude',
     '.config/anthropic',
@@ -131,8 +198,12 @@ describe("sandbox residue in the user's HOME (#263)", () => {
     // Written during the session: kept, being someone's.
     writeFileSync(join(home, '.gitconfig'), '[user]\n');
     mkdirSync(join(home, '.npm', '_cacache'), { recursive: true });
-    const removed = removeSandboxResidue(r);
+    const { removed } = removeSandboxResidue(r);
     expect(removed).toContain(join('~', '.zshrc'));
+    // The mount points of a session that died mid-command (#391).
+    for (const p of ['.ssh', '.zshenv', '.mcp.json', '.local', '.claude/bridge-spawn']) {
+      expect(removed).toContain(join('~', p));
+    }
     expect(removed).not.toContain(join('~', '.netrc'));
     expect(readdirSync(home).sort()).toEqual(
       ['.bashrc', '.config', '.gitconfig', '.netrc', '.npm'].sort(),
@@ -155,12 +226,602 @@ describe("sandbox residue in the user's HOME (#263)", () => {
       residueSnapshot(cwd, undefined, 'linux'),
     ]) {
       sandbox();
-      expect(removeSandboxResidue(r)).toEqual([]);
+      expect(removeSandboxResidue(r).removed).toEqual([]);
       expect(readdirSync(home)).toContain('.bashrc');
     }
   });
 
   it('turns the npm log off for the sessions it runs', () => {
     expect(SANDBOX_ENV).toEqual({ npm_config_logs_max: '0' });
+  });
+});
+
+/** A throwaway git repo with a linked worktree, as Tacet's checkouts are. */
+function gitRepo(root: string): { repo: string; wt: string } {
+  const repo = join(root, 'repo');
+  const wt = join(root, 'wts', 'wt');
+  mkdirSync(repo);
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, env, stdio: 'pipe' });
+  git('init', '-q', '-b', 'main');
+  git(
+    '-c',
+    'user.name=t',
+    '-c',
+    'user.email=t@t.invalid',
+    'commit',
+    '-q',
+    '--allow-empty',
+    '-m',
+    'x',
+  );
+  git('worktree', 'add', '-q', wt);
+  return { repo, wt };
+}
+
+describe('sandbox mount points above the checkout (#391)', () => {
+  let root: string;
+  let home: string;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-ancestors-')));
+    home = join(root, 'home');
+    mkdirSync(home);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  /** What a session that died mid-command leaves in `dir`: a `.claude` dir or its entries. */
+  const leave = (dir: string) => {
+    try {
+      mkdirSync(join(dir, '.claude'));
+    } catch {
+      // There already: the sandbox fills in its missing entries instead.
+      for (const p of ANCESTOR_PLACEHOLDERS.filter((p) => p.startsWith('.claude/'))) {
+        try {
+          writeFileSync(join(dir, p), '', { flag: 'wx' });
+        } catch {
+          // There already.
+        }
+      }
+    }
+    try {
+      writeFileSync(join(dir, '.mcp.json'), '', { flag: 'wx' });
+    } catch {
+      // There already.
+    }
+  };
+
+  it('looks in every ancestor below HOME or `/`, and the main checkout of a linked worktree', () => {
+    const { repo, wt } = gitRepo(root);
+    expect(mainCheckout(wt)).toBe(repo);
+    expect(mainCheckout(repo)).toBeUndefined();
+    expect(mainCheckout(home)).toBeUndefined();
+    const dirs = residueDirs(wt, home);
+    expect(dirs.slice(0, 2)).toEqual([join(root, 'wts'), root]);
+    expect(dirs).toContain(repo);
+    expect(dirs).not.toContain('/');
+    expect(dirs).not.toContain(home);
+    // Under HOME: up to HOME, which has its own list.
+    const below = join(home, 'a', 'b');
+    mkdirSync(below, { recursive: true });
+    expect(residueDirs(below, home)).toEqual([join(home, 'a')]);
+    // From the real path: a cwd reached through a link is walked where it really is.
+    symlinkSync(below, join(root, 'link'));
+    expect(residueDirs(join(root, 'link'), home)).toEqual([join(home, 'a')]);
+  });
+
+  it('removes what the session left above a linked worktree, and keeps what was there', () => {
+    const { repo, wt } = gitRepo(root);
+    // The main checkout and one ancestor have a `.claude` of their own.
+    mkdirSync(join(repo, '.claude'));
+    writeFileSync(join(repo, '.claude', 'x.md'), 'x');
+    mkdirSync(join(root, 'wts', '.claude'));
+    writeFileSync(join(root, '.mcp.json'), '');
+    const r = residueSnapshot(wt, home, 'linux');
+    for (const d of [join(root, 'wts'), root, repo]) leave(d);
+    // Written during the session: kept, being someone's.
+    writeFileSync(join(root, 'wts', '.mcp.json'), '{}');
+    const { removed } = removeSandboxResidue(r);
+    expect(removed).toContain(join(repo, '.mcp.json'));
+    expect(removed).toContain(join(root, 'wts', '.claude', 'settings.json'));
+    expect(readdirSync(join(repo, '.claude'))).toEqual(['x.md']);
+    expect(readdirSync(join(root, 'wts', '.claude'))).toEqual([]);
+    expect(existsSync(join(root, 'wts', '.mcp.json'))).toBe(true);
+    // Existed before, empty or not: kept.
+    expect(existsSync(join(root, '.mcp.json'))).toBe(true);
+    expect(existsSync(join(root, '.claude'))).toBe(false);
+  });
+
+  it('touches no ancestor that became a symlink, nor anything above `/`', () => {
+    const cwd = join(root, 'p', 'cwd');
+    mkdirSync(cwd, { recursive: true });
+    const r = residueSnapshot(cwd, home, 'linux');
+    // The ancestor `p` is moved away and replaced by a link to it: what is there is not touched.
+    renameSync(join(root, 'p'), join(root, 'elsewhere'));
+    symlinkSync(join(root, 'elsewhere'), join(root, 'p'));
+    leave(join(root, 'elsewhere'));
+    removeSandboxResidue(r);
+    expect(readdirSync(join(root, 'elsewhere')).sort()).toEqual(['.claude', '.mcp.json', 'cwd']);
+    expect(r.ancestors?.map((a) => a.dir)).not.toContain('/');
+  });
+
+  it('records nothing above the checkout off Linux', () => {
+    const r = residueSnapshot(home, undefined, 'darwin');
+    expect(r.ancestors).toBeUndefined();
+    expect(r.gitMissing).toBeUndefined();
+    expect(r.home).toBeUndefined();
+  });
+});
+
+describe('the empty `.git` of a plain cwd (#358, #391)', () => {
+  let root: string;
+  let cwd: string;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-plain-git-')));
+    cwd = join(root, 'cwd');
+    mkdirSync(cwd);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('removes an empty `.git` left in a cwd that had none', () => {
+    const r = residueSnapshot(cwd, undefined, 'linux');
+    expect(r.gitMissing).toBe(true);
+    mkdirSync(join(cwd, '.git'));
+    expect(removeSandboxResidue(r).removed).toContain('.git');
+    expect(existsSync(join(cwd, '.git'))).toBe(false);
+  });
+
+  it('never removes a `.git` that was there, is a repo, a file or a link', () => {
+    // There before the session: kept, even empty.
+    mkdirSync(join(cwd, '.git'));
+    const had = residueSnapshot(cwd, undefined, 'linux');
+    expect(had.gitMissing).toBeUndefined();
+    removeSandboxResidue(had);
+    expect(existsSync(join(cwd, '.git'))).toBe(true);
+    rmSync(join(cwd, '.git'), { recursive: true });
+    // Made during the session: a repo (`git init`, a `HEAD`) is never empty, so `rmdir` refuses it.
+    const r = residueSnapshot(cwd, undefined, 'linux');
+    mkdirSync(join(cwd, '.git'));
+    writeFileSync(join(cwd, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    removeSandboxResidue(r);
+    expect(existsSync(join(cwd, '.git', 'HEAD'))).toBe(true);
+    rmSync(join(cwd, '.git'), { recursive: true });
+    // A linked worktree's `.git` file, or a link to an empty directory elsewhere: kept.
+    writeFileSync(join(cwd, '.git'), 'gitdir: /elsewhere/.git/worktrees/x\n');
+    removeSandboxResidue(r);
+    expect(existsSync(join(cwd, '.git'))).toBe(true);
+    rmSync(join(cwd, '.git'));
+    mkdirSync(join(root, 'empty'));
+    symlinkSync(join(root, 'empty'), join(cwd, '.git'));
+    expect(removeSandboxResidue(r).removed).toEqual([]);
+    expect(existsSync(join(root, 'empty'))).toBe(true);
+  });
+});
+
+describe('mount points a running sandboxed command holds (#391)', () => {
+  let root: string;
+  let cwd: string;
+  let home: string;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-mounted-')));
+    cwd = join(root, 'p', 'cwd');
+    home = join(root, 'home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  /** A mountinfo line for a bubblewrap deny bind at `at` (escaped as the kernel does). */
+  const line = (id: number, at: string) =>
+    `${id} 1 0:5 /null ${at.replace(/ /g, '\\040')} ro,nosuid shared:2 - devtmpfs udev rw`;
+
+  it('reads mount points from mountinfo, undoing the octal escapes', () => {
+    const text = [
+      '22 29 0:21 / /proc rw,relatime - proc proc rw',
+      line(23, '/w/a dir/.mcp.json'),
+      '24 29 0:6 / /x\\134y\\011z rw - tmpfs tmpfs rw',
+      '',
+    ].join('\n');
+    expect(mountPoints(text)).toEqual(['/proc', '/w/a dir/.mcp.json', '/x\\y\tz']);
+  });
+
+  it('asks the mount tables once, only when there is something to remove, and only on Linux', () => {
+    let reads = 0;
+    const read = () => {
+      reads++;
+      return [line(30, '/w/.mcp.json')];
+    };
+    const check = liveMountCheck(read, 'linux');
+    expect(reads).toBe(0);
+    expect(check('/w/.mcp.json')).toBe(true);
+    expect(check('/w/.bashrc')).toBe(false);
+    expect(reads).toBe(1);
+    expect(liveMountCheck(read, 'darwin')('/w/.mcp.json')).toBe(false);
+    expect(reads).toBe(1);
+    // Mount tables that can't be read at all: everything counts as held, nothing is removed.
+    const broken = liveMountCheck(() => {
+      throw new Error('no /proc');
+    }, 'linux');
+    expect(broken('/w/anything')).toBe(true);
+    // Nor when the reader says it can't tell, or read no table.
+    expect(liveMountCheck(() => undefined, 'linux')('/w/anything')).toBe(true);
+    expect(liveMountCheck(() => [], 'linux')('/w/anything')).toBe(true);
+    // One table with nothing held: nothing is.
+    expect(liveMountCheck(() => [''], 'linux')('/w/anything')).toBe(false);
+  });
+
+  it('tells whether a mount point lies inside a directory, and whether it could not tell', () => {
+    const check = liveMountCheck(() => [line(30, '/t/tacet-c-a/claude-0/.claude')], 'linux');
+    expect(check.unknown?.()).toBe(false);
+    expect(check.under?.('/t/tacet-c-a')).toBe(true);
+    expect(check.under?.('/t/tacet-c-a/')).toBe(true);
+    // Not the path itself, nor a sibling that shares its start.
+    expect(check.under?.('/t/tacet-c-a/claude-0/.claude')).toBe(false);
+    expect(check.under?.('/t/tacet-c')).toBe(false);
+    expect(check.unknown?.()).toBe(false);
+    const unknown = liveMountCheck(() => undefined, 'linux');
+    expect(unknown.under?.('/anywhere')).toBe(true);
+    expect(unknown.unknown?.()).toBe(true);
+    const off = liveMountCheck(() => undefined, 'darwin');
+    expect([off('/x'), off.under?.('/x'), off.unknown?.()]).toEqual([false, false, false]);
+  });
+
+  it('removes only the entries it is told to, and the listed directories that hold one', () => {
+    const r = residueSnapshot(cwd, home, 'linux');
+    const none = liveMountCheck(() => [''], 'linux');
+    writeFileSync(join(cwd, '.github'), '');
+    writeFileSync(join(cwd, '.bashrc'), '');
+    mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+    writeFileSync(join(home, '.ssh'), '');
+    writeFileSync(join(root, 'p', '.mcp.json'), '');
+    const only = new Set(['.github', join('~', '.local', 'bin')]);
+    const { removed, skipped } = removeSandboxResidue(r, none, only);
+    expect(skipped).toEqual([]);
+    expect(removed.sort()).toEqual(
+      ['.github', join('~', '.local', 'bin'), join('~', '.local')].sort(),
+    );
+    for (const p of [join(cwd, '.bashrc'), join(home, '.ssh'), join(root, 'p', '.mcp.json')]) {
+      expect(existsSync(p), p).toBe(true);
+    }
+    // Nothing to remove: nothing is read.
+    let reads = 0;
+    const counting = liveMountCheck(() => {
+      reads++;
+      return [''];
+    }, 'linux');
+    expect(removeSandboxResidue(r, counting, new Set())).toEqual({ removed: [], skipped: [] });
+    expect(reads).toBe(0);
+  });
+
+  it('reads the live mount tables of this machine', () => {
+    if (process.platform !== 'linux') return;
+    const texts = liveMountinfo() ?? [];
+    expect(texts.length).toBeGreaterThan(0);
+    expect(texts.flatMap(mountPoints)).toContain('/');
+  });
+
+  describe('every live process, read through its threads where it must be', () => {
+    type Entry = string | string[] | Error | (() => string);
+    const fail = (code: string) => Object.assign(new Error(code), { code });
+    const ME = process.getuid?.() ?? 1000;
+    /**
+     * A `/p` that holds `entries` (a list for a directory), and every `mountinfo` read. A path's
+     * owner is the entry `<path>@uid` (a uid, or an error to throw), this user by default.
+     */
+    const fakeProc = (entries: Record<string, Entry>): ProcReader & { reads: string[] } => {
+      const reads: string[] = [];
+      const get = (p: string) => {
+        const e = entries[p];
+        if (e === undefined) throw fail('ENOENT');
+        if (e instanceof Error) throw e;
+        return typeof e === 'function' ? e() : e;
+      };
+      return {
+        reads,
+        list: (p) => {
+          const v = get(p);
+          if (!Array.isArray(v)) throw fail('ENOTDIR');
+          return v;
+        },
+        read: (p) => {
+          if (p.endsWith('/mountinfo')) reads.push(p);
+          const v = get(p);
+          if (typeof v !== 'string') throw fail('EISDIR');
+          return v;
+        },
+        link: (p) => {
+          const v = get(p);
+          if (typeof v !== 'string') throw fail('EINVAL');
+          return v;
+        },
+        owner: (p) => {
+          const e = entries[`${p}@uid`];
+          if (e instanceof Error) throw e;
+          return e === undefined ? ME : Number(e);
+        },
+      };
+    };
+    const OWN = 'mnt:[1]';
+    /** A process in namespace `ns` whose own entry reads. */
+    const proc = (pid: number, ns: string, text: string): Record<string, Entry> => ({
+      [`/p/${pid}/ns/mnt`]: ns,
+      [`/p/${pid}/mountinfo`]: text,
+    });
+    /** A thread whose table can't be read (`code`), in state `state`. */
+    const unreadable = (at: string, state: string, code = 'EINVAL'): Record<string, Entry> => ({
+      [`${at}/ns/mnt`]: fail(code),
+      [`${at}/mountinfo`]: fail(code),
+      [`${at}/stat`]: `9 (a) b) ${state} 1 1`,
+    });
+    const me = (pids: string[]) => ({ '/p': ['self', ...pids], '/p/self/ns/mnt': OWN });
+
+    it('reads a process whose main thread exited through a thread still running', () => {
+      const fs = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        // The leader has exited (a zombie thread); thread 21 runs the sandboxed command.
+        ...unreadable('/p/20', 'Z'),
+        '/p/20/task': ['20', '21'],
+        ...unreadable('/p/20/task/20', 'Z'),
+        '/p/20/task/21/ns/mnt': 'mnt:[2]',
+        '/p/20/task/21/mountinfo': line(2, '/w/.vscode'),
+      });
+      const texts = liveMountinfo('/p', fs);
+      expect(texts?.flatMap(mountPoints)).toEqual(['/', '/w/.vscode']);
+    });
+
+    it('cannot tell when a live process reads through none of its threads', () => {
+      for (const code of ['EINVAL', 'EACCES']) {
+        const fs = fakeProc({
+          ...me(['10', '20']),
+          ...proc(10, OWN, line(1, '/')),
+          ...unreadable('/p/20', 'S', code),
+          '/p/20/task': ['20', '21'],
+          ...unreadable('/p/20/task/20', 'Z', code),
+          ...unreadable('/p/20/task/21', 'S', code),
+        });
+        expect(liveMountinfo('/p', fs), code).toBeUndefined();
+      }
+      // Nor when its threads can't even be listed.
+      const unlisted = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        ...unreadable('/p/20', 'S'),
+        '/p/20/task': fail('EACCES'),
+      });
+      expect(liveMountinfo('/p', unlisted)).toBeUndefined();
+    });
+
+    it('reads through its threads a process whose own entry says it is gone', () => {
+      // The kernel answers ENOENT for a while as a leader thread exits with others still running.
+      const fs = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        '/p/20/ns/mnt': fail('ENOENT'),
+        '/p/20/mountinfo': fail('ENOENT'),
+        '/p/20/task': ['20', '21'],
+        '/p/20/task/20/mountinfo': fail('ENOENT'),
+        '/p/20/task/21/ns/mnt': 'mnt:[2]',
+        '/p/20/task/21/mountinfo': line(2, '/w/.vscode'),
+      });
+      expect(liveMountinfo('/p', fs)?.flatMap(mountPoints)).toEqual(['/', '/w/.vscode']);
+      // Its threads can't be listed for a reason other than its being gone: unknown.
+      const unlisted = fakeProc({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        '/p/20/mountinfo': fail('ENOENT'),
+        '/p/20/task': fail('EACCES'),
+      });
+      expect(liveMountinfo('/p', unlisted)).toBeUndefined();
+    });
+
+    it("ignores another user's process it can't read, never one of this user's", () => {
+      const other = String(ME + 1);
+      /** Process 20, unreadable through every thread (or its threads unlisted), owned by `uid`. */
+      const hidden = (uid: Entry, listed = true): Record<string, Entry> => ({
+        ...me(['10', '20']),
+        ...proc(10, OWN, line(1, '/')),
+        ...unreadable('/p/20', 'S', 'EACCES'),
+        '/p/20@uid': uid,
+        ...(listed
+          ? { '/p/20/task': ['20'], ...unreadable('/p/20/task/20', 'S', 'EACCES') }
+          : { '/p/20/task': fail('EACCES') }),
+      });
+      // hidepid=1: another user's process shows in the listing but can't be read.
+      for (const listed of [true, false]) {
+        expect(liveMountinfo('/p', fakeProc(hidden(other, listed)), ME)).toEqual([line(1, '/')]);
+        expect(liveMountinfo('/p', fakeProc(hidden(String(ME), listed)), ME)).toBeUndefined();
+      }
+      // Gone by the time its owner is asked: left out. An owner that can't be told: unknown.
+      expect(liveMountinfo('/p', fakeProc(hidden(fail('ENOENT'))), ME)).toEqual([line(1, '/')]);
+      expect(liveMountinfo('/p', fakeProc(hidden(fail('EACCES'))), ME)).toBeUndefined();
+      // So is every process that can't be read, when this process's uid can't be told.
+      expect(liveMountinfo('/p', fakeProc(hidden(other)), null)).toBeUndefined();
+    });
+
+    it('leaves out a process that vanished, or whose every thread is a zombie', () => {
+      const fs = fakeProc({
+        ...me(['10', '20', '30', '40']),
+        ...proc(10, OWN, line(1, '/')),
+        // Gone between the listing and the read.
+        '/p/20/mountinfo': fail('ENOENT'),
+        // Gone between the read and the thread listing.
+        ...unreadable('/p/30', 'S'),
+        // A zombie not yet reaped: it holds no mount namespace.
+        ...unreadable('/p/40', 'Z'),
+        '/p/40/task': ['40'],
+        ...unreadable('/p/40/task/40', 'Z'),
+      });
+      expect(liveMountinfo('/p', fs)?.flatMap(mountPoints)).toEqual(['/']);
+    });
+
+    it("cannot tell when nothing was read, or this process's own namespace was not", () => {
+      expect(liveMountinfo('/p', fakeProc(me([])))).toBeUndefined();
+      const others = fakeProc({ ...me(['20']), ...proc(20, 'mnt:[2]', line(2, '/')) });
+      expect(liveMountinfo('/p', others)).toBeUndefined();
+      // Its own namespace unknown too.
+      const noSelf = fakeProc({ '/p': ['10'], ...proc(10, OWN, line(1, '/')) });
+      expect(liveMountinfo('/p', noSelf)).toBeUndefined();
+    });
+
+    it('reads each namespace once, and never takes a reused pid for one it did not read', () => {
+      const fs = fakeProc({
+        ...me(['10', '11', '20', '21']),
+        ...proc(10, OWN, line(1, '/')),
+        ...proc(11, OWN, line(1, '/')),
+        // Pid 20 was reused while it was read: what it read was not namespace 2.
+        '/p/20/ns/mnt': (() => {
+          let n = 0;
+          return () => (n++ === 0 ? 'mnt:[2]' : 'mnt:[3]');
+        })(),
+        '/p/20/mountinfo': line(3, '/x'),
+        ...proc(21, 'mnt:[2]', line(2, '/w/.vscode')),
+      });
+      const texts = liveMountinfo('/p', fs);
+      expect(fs.reads).toEqual(['/p/10/mountinfo', '/p/20/mountinfo', '/p/21/mountinfo']);
+      expect(texts?.flatMap(mountPoints)).toEqual(['/', '/x', '/w/.vscode']);
+    });
+  });
+
+  it('keeps an empty entry that is a live mount point, and reports it as skipped', () => {
+    const r = residueSnapshot(cwd, home, 'linux');
+    // The command still runs: bubblewrap holds these as mount points in its namespace.
+    writeFileSync(join(cwd, '.vscode'), '');
+    writeFileSync(join(cwd, '.bashrc'), '');
+    mkdirSync(join(cwd, '.git'));
+    mkdirSync(join(root, 'p', '.claude'));
+    writeFileSync(join(root, 'p', '.mcp.json'), '');
+    writeFileSync(join(home, '.zshenv'), '');
+    writeFileSync(join(home, '.ssh'), '');
+    const held = [
+      join(cwd, '.vscode'),
+      join(cwd, '.git'),
+      join(root, 'p', '.claude'),
+      join(home, '.zshenv'),
+    ];
+    const mounted = liveMountCheck(() => [held.map((p, i) => line(40 + i, p)).join('\n')], 'linux');
+    const { removed, skipped } = removeSandboxResidue(r, mounted);
+    expect(skipped.sort()).toEqual(
+      ['.vscode', '.git', join(root, 'p', '.claude'), join('~', '.zshenv')].sort(),
+    );
+    for (const p of held) expect(existsSync(p), p).toBe(true);
+    expect(removed.sort()).toEqual(
+      ['.bashrc', join(root, 'p', '.mcp.json'), join('~', '.ssh')].sort(),
+    );
+    // Once the command is gone, a later cleanup removes them.
+    const after = removeSandboxResidue(
+      r,
+      liveMountCheck(() => [''], 'linux'),
+    );
+    expect(after.skipped).toEqual([]);
+    for (const p of held) expect(existsSync(p), p).toBe(false);
+  });
+
+  it('touches nothing in a checkout or HOME that became a symlink', () => {
+    const r = residueSnapshot(cwd, home, 'linux');
+    const none = liveMountCheck(() => [''], 'linux');
+    for (const [dir, name] of [
+      [cwd, '.vscode'],
+      [home, '.zshenv'],
+    ] as const) {
+      renameSync(dir, `${dir}-real`);
+      symlinkSync(`${dir}-real`, dir);
+      writeFileSync(join(`${dir}-real`, name), '');
+    }
+    expect(removeSandboxResidue(r, none).removed).toEqual([]);
+    expect(existsSync(join(`${cwd}-real`, '.vscode'))).toBe(true);
+    expect(existsSync(join(`${home}-real`, '.zshenv'))).toBe(true);
+  });
+
+  it('records the checkout and HOME by their real paths', () => {
+    symlinkSync(cwd, join(root, 'link'));
+    symlinkSync(home, join(root, 'home-link'));
+    const r = residueSnapshot(join(root, 'link'), join(root, 'home-link'), 'linux');
+    expect(r.cwd).toBe(cwd);
+    expect(r.home?.dir).toBe(home);
+  });
+});
+
+describe('the residue record the crash sweep reads (#391)', () => {
+  let root: string;
+  let cwd: string;
+  let home: string;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-record-')));
+    cwd = join(root, 'w', 'cwd');
+    home = join(root, 'home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  const json = (o: unknown) => JSON.parse(JSON.stringify(o)) as unknown;
+
+  it('reads back what it wrote', () => {
+    writeFileSync(join(cwd, 'package.json'), '{}');
+    writeFileSync(join(home, '.bashrc'), '');
+    const r = residueSnapshot(cwd, home, 'linux');
+    expect(r.ancestors?.map((a) => a.dir)).toContain(join(root, 'w'));
+    expect(residueFromRecord(json(residueRecord(r)), home)).toEqual(r);
+    const bare = { cwd, before: new Set<string>() };
+    expect(residueFromRecord(residueRecord(bare), undefined)).toEqual(bare);
+  });
+
+  it('trusts no record that names a relative dir or a path its list does not have', () => {
+    const ok = { cwd, before: [] };
+    for (const bad of [
+      null,
+      'x',
+      { cwd: 'w', before: [] },
+      { cwd, before: ['src/main.ts'] },
+      { ...ok, ancestors: [{ dir: '/a', before: ['../x'] }] },
+      { ...ok, ancestors: [{ dir: 'a', before: [] }] },
+      { ...ok, ancestors: {} },
+      { ...ok, home: { dir: home, before: ['.config/gh/hosts.yml'] } },
+    ]) {
+      expect(residueFromRecord(bad, home), JSON.stringify(bad)).toBeUndefined();
+    }
+  });
+
+  it('removes nothing in an unrelated dir a forged record names as an ancestor', () => {
+    const unrelated = join(root, 'unrelated');
+    mkdirSync(unrelated);
+    writeFileSync(join(unrelated, '.mcp.json'), '');
+    const rec = residueRecord(residueSnapshot(cwd, home, 'linux'));
+    rec.ancestors = [...(rec.ancestors ?? []), { dir: unrelated, before: [] }];
+    const r = residueFromRecord(json(rec), home);
+    expect(r?.ancestors?.map((a) => a.dir)).not.toContain(unrelated);
+    if (r)
+      removeSandboxResidue(
+        r,
+        liveMountCheck(() => [''], 'linux'),
+      );
+    expect(existsSync(join(unrelated, '.mcp.json'))).toBe(true);
+    // An ancestor the record lacks is not cleaned with a guessed snapshot: it is skipped.
+    const lacking = residueRecord(residueSnapshot(cwd, home, 'linux'));
+    lacking.ancestors = [];
+    expect(residueFromRecord(json(lacking), home)?.ancestors).toEqual([]);
+  });
+
+  it("trusts no record whose HOME is not the sweeper's, nor a symlinked checkout or HOME", () => {
+    const rec = json(residueRecord(residueSnapshot(cwd, home, 'linux')));
+    const other = join(root, 'other-home');
+    mkdirSync(other);
+    expect(residueFromRecord(rec, other)).toBeUndefined();
+    expect(residueFromRecord(rec, undefined)).toBeUndefined();
+    // A session with no HOME, read back by a sweeper that has one: not its record either.
+    const homeless = json(residueRecord(residueSnapshot(cwd, undefined, 'linux')));
+    expect(residueFromRecord(homeless, home)).toBeUndefined();
+    // The sweeper's HOME through a link compares after symlinks.
+    symlinkSync(home, join(root, 'home-link'));
+    expect(residueFromRecord(rec, join(root, 'home-link'))).toBeDefined();
+    // The checkout, then HOME, swapped for a link to where it went.
+    for (const dir of [cwd, home]) {
+      renameSync(dir, `${dir}-real`);
+      symlinkSync(`${dir}-real`, dir);
+      expect(residueFromRecord(rec, home), dir).toBeUndefined();
+      rmSync(dir);
+      renameSync(`${dir}-real`, dir);
+    }
+    expect(residueFromRecord(rec, home)).toBeDefined();
   });
 });

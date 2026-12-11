@@ -7,11 +7,13 @@ import {
   authEnv,
   claudeEnvAllow,
   claudeTmpEnv,
+  type HeldResidue,
+  type MountCheck,
   makeClaudeTmpdir,
   refuseSharedCwd,
   releaseClaudeTmpdir,
+  releaseSessionResidue,
   removeClaudeConfigDir,
-  removeSandboxResidue,
   repoOf,
   residueSnapshot,
   SANDBOX_ENV,
@@ -113,6 +115,12 @@ export interface PtyAdapterOptions {
    * `os.tmpdir()`.
    */
   tmpRoot?: string;
+  /**
+   * For tests: a fresh check of which paths a live process holds as mount points, asked once for
+   * each cleanup of sandbox residue (a start's, a close's, the sweep's; #391). Default: the live
+   * mount tables.
+   */
+  mountCheck?: () => MountCheck;
   /** For tests: the host token path checked at start (#291). Default: Claude Code's fixed one. */
   hostTokenFile?: string;
   /**
@@ -280,8 +288,26 @@ export class PtyAdapter implements AgentAdapter {
   readonly #sessions = new Map<string, Session>();
   readonly #hooks = new HookServer();
   #swept = false;
+  /** Whether the private temp dirs crashed hosts left were swept (#326, #391). */
+  #sweptTmp = false;
+  /**
+   * Closed sessions whose sandbox residue a command still held as mount points, with their private
+   * temp dirs: tried again at each start and close (#391).
+   */
+  #held: HeldResidue[] = [];
+  /** Whether `onWarning` was told that the mount tables could not be read (#391): once. */
+  #warnedMounts = false;
   /** Claude config roots (`<repo state>/claude-pty`) already swept for old sessions. */
   readonly #sweptRoots = new Set<string>();
+
+  /** Told once per adapter that the residue cleanup can't tell what is held, so it keeps it all. */
+  readonly #mountsUnknown = (): void => {
+    if (this.#warnedMounts) return;
+    this.#warnedMounts = true;
+    this.#opts.onWarning?.(
+      "can't read which files and folders running sandboxed commands hold (in /proc): the empty files and folders Claude Code's sandbox leaves, and the sessions' private temp dirs, are kept rather than removed (#391)",
+    );
+  };
 
   constructor(opts: PtyAdapterOptions = {}) {
     this.#opts = opts;
@@ -313,7 +339,6 @@ export class PtyAdapter implements AgentAdapter {
       } catch {
         // Tried again by the next adapter that starts.
       }
-      sweepClaudeTmpdirs(this.#opts.tmpRoot);
     }
 
     // Environment: the allowlist of the user's (#147), checked for an API key, then Tacet's own.
@@ -335,6 +360,14 @@ export class PtyAdapter implements AgentAdapter {
     // The commands the Worker runs never see its key (#150).
     const scrub = !(this.#opts.subprocessScrub === false && this.#opts.spawn);
     const env = scrub ? { ...withSubprocessScrub(keyed), ...SANDBOX_ENV } : keyed;
+    if (!this.#sweptTmp) {
+      // Once per adapter, before this session's snapshot, so what the sweep removes is not taken
+      // for the user's; its records must name the HOME this adapter's sessions run with (#391).
+      this.#sweptTmp = true;
+      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
+    }
+    // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
+    this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck, this.#mountsUnknown);
 
     const vendorSessionId = opts.resume?.vendorSessionId ?? randomUUID();
     const handle: SessionHandle = { id: randomUUID(), vendorSessionId };
@@ -342,7 +375,8 @@ export class PtyAdapter implements AgentAdapter {
     // The sandbox makes its cwd a write root and leaves placeholders there: never a shared dir.
     if (scrub) refuseSharedCwd(cwd, base, keyed.HOME);
     // The sandbox the scrub turns on leaves empty placeholders in the checkout and the HOME it
-    // runs with; removed at close (#263).
+    // runs with, and mount points there and above when Claude Code dies mid-command; removed at
+    // close, or by the sweep when the host died (#263, #391).
     const placeholders = scrub ? residueSnapshot(cwd, env.HOME) : undefined;
     // From the user's environment, not the Worker's: where state lives never depends on a session.
     const home = (this.#opts.baseEnv ?? process.env).HOME ?? homedir();
@@ -380,7 +414,8 @@ export class PtyAdapter implements AgentAdapter {
       if (scrub) {
         // Claude Code's own temp files and the sandbox's placeholders in a dir of this
         // session's, not the shared temp dir (#326).
-        const made = makeClaudeTmpdir(this.#opts.tmpRoot);
+        // Its record names what the sandbox may leave, for the sweep after a crash (#391).
+        const made = makeClaudeTmpdir(this.#opts.tmpRoot, undefined, placeholders);
         if (made.warning) this.#opts.onWarning?.(made.warning);
         if (made.dir) {
           tmpDir = made.dir;
@@ -658,8 +693,14 @@ export class PtyAdapter implements AgentAdapter {
     // Claude Code has exited: its transcript is complete.
     this.#usage(s);
     for (const f of s.files) removeSessionFile(f);
-    if (s.placeholders) removeSandboxResidue(s.placeholders);
-    if (s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+    // A command Claude Code left running still holds some as mount points: they, the private temp
+    // dir and its record (which names them) stay, tried again at this adapter's next start or
+    // close, and by the sweep once this host is gone (#391).
+    this.#held = releaseSessionResidue(
+      [...this.#held, { residue: s.placeholders, tmpDir: s.tmpDir }],
+      this.#opts.mountCheck,
+      this.#mountsUnknown,
+    );
     await this.#hooks.unregister(s.hookKey);
     this.#setState(s, 'done');
     s.events.end();

@@ -44,16 +44,18 @@ import { authEnv, type ClaudeAuthRoute, claudeEnvAllow, withSubprocessScrub } fr
 import { isOwnDir, removeClaudeConfigDir, repoOf, sweepClaudeConfigDirs } from './config-dirs.js';
 import { removeMcpConfig, sweepStaleMcpConfigs, writeMcpConfig } from './mcp-config.js';
 import {
-  removeSandboxResidue,
+  type MountCheck,
   residueSnapshot,
   SANDBOX_ENV,
   type SandboxResidue,
 } from './placeholders.js';
 import {
   claudeTmpEnv,
+  type HeldResidue,
   makeClaudeTmpdir,
   refuseSharedCwd,
   releaseClaudeTmpdir,
+  releaseSessionResidue,
   sweepClaudeTmpdirs,
 } from './private-tmp.js';
 import { StderrTail, signalGroup, spawnInOwnSession } from './spawn.js';
@@ -125,6 +127,12 @@ export interface ClaudeSdkAdapterOptions {
    * Default `os.tmpdir()`.
    */
   tmpRoot?: string;
+  /**
+   * For tests: a fresh check of which paths a live process holds as mount points, asked once for
+   * each cleanup of sandbox residue (a start's, a close's, the sweep's; #391). Default: the live
+   * mount tables.
+   */
+  mountCheck?: () => MountCheck;
   /**
    * Told how many stale MCP config files (of Mini-conductors no longer running) were removed when
    * this adapter started its first session (#108). Only the count: never names or contents.
@@ -277,8 +285,24 @@ export class ClaudeSdkAdapter implements AgentAdapter {
   /** Last cumulative cost seen per vendor session, so resume and fork report deltas. */
   readonly #costTotals = new Map<string, number>();
   #swept = false;
+  /**
+   * Closed sessions whose sandbox residue a command still held as mount points, with their private
+   * temp dirs: tried again at each start and close (#391).
+   */
+  #held: HeldResidue[] = [];
+  /** Whether `onWarning` was told that the mount tables could not be read (#391): once. */
+  #warnedMounts = false;
   /** Config roots already swept by this adapter (#237). */
   readonly #sweptRoots = new Set<string>();
+
+  /** Told once per adapter that the residue cleanup can't tell what is held, so it keeps it all. */
+  readonly #mountsUnknown = (): void => {
+    if (this.#warnedMounts) return;
+    this.#warnedMounts = true;
+    this.#opts.onWarning?.(
+      "can't read which files and folders running sandboxed commands hold (in /proc): the empty files and folders Claude Code's sandbox leaves, and the sessions' private temp dirs, are kept rather than removed (#391)",
+    );
+  };
 
   constructor(opts: ClaudeSdkAdapterOptions = {}) {
     this.#opts = opts;
@@ -323,8 +347,24 @@ export class ClaudeSdkAdapter implements AgentAdapter {
     // The sandbox makes its cwd a write root and leaves placeholders there: never a shared dir.
     if (scrub) refuseSharedCwd(opts.cwd, base, routed.HOME);
     const env = scrub ? { ...withSubprocessScrub(routed), ...SANDBOX_ENV } : routed;
+    if (!this.#swept) {
+      // Once per adapter, which lives as long as its Mini-conductor: files a crashed one left.
+      // Before this session's snapshot, so what the sweep removes is not taken for the user's.
+      this.#swept = true;
+      // Cleanup never stands in the way of a session.
+      try {
+        const removed = sweepStaleMcpConfigs(this.#opts.mcpConfigDir);
+        this.#opts.onSweep?.(removed);
+      } catch {
+        // Tried again by the next Mini-conductor that starts.
+      }
+      sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
+    }
+    // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
+    this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck, this.#mountsUnknown);
     // The sandbox the scrub turns on leaves empty placeholders in the checkout and the HOME it
-    // runs with; removed at close (#263).
+    // runs with, and mount points there and above when Claude Code dies mid-command; removed at
+    // close, or by the sweep when the host died (#263, #391).
     const placeholders = scrub ? residueSnapshot(opts.cwd, env.HOME) : undefined;
     // Tacet owns the effort: this variable overrides the `effort` option and later
     // `applyFlagSettings` calls without any sign that it did.
@@ -403,23 +443,12 @@ export class ClaudeSdkAdapter implements AgentAdapter {
       if (madeConfigDir && configDir) rmSync(configDir, { recursive: true, force: true });
     };
 
-    if (!this.#swept) {
-      // Once per adapter, which lives as long as its Mini-conductor: files a crashed one left.
-      this.#swept = true;
-      // Cleanup never stands in the way of a session.
-      try {
-        const removed = sweepStaleMcpConfigs(this.#opts.mcpConfigDir);
-        this.#opts.onSweep?.(removed);
-      } catch {
-        // Tried again by the next Mini-conductor that starts.
-      }
-      sweepClaudeTmpdirs(this.#opts.tmpRoot);
-    }
     if (scrub) {
       // Claude Code's own temp files and the sandbox's placeholders in a dir of this session's,
       // not the shared temp dir (#326).
       try {
-        const made = makeClaudeTmpdir(this.#opts.tmpRoot);
+        // Its record names what the sandbox may leave, for the sweep after a crash (#391).
+        const made = makeClaudeTmpdir(this.#opts.tmpRoot, undefined, placeholders);
         if (made.warning) this.#opts.onWarning?.(made.warning);
         if (made.dir) {
           tmpDir = made.dir;
@@ -681,8 +710,14 @@ export class ClaudeSdkAdapter implements AgentAdapter {
         // Reaping is best effort; the rest of close() still runs.
       }
       if (s.mcpConfigPath) removeMcpConfig(s.mcpConfigPath);
-      if (s.placeholders) removeSandboxResidue(s.placeholders);
-      if (s.tmpDir) releaseClaudeTmpdir(s.tmpDir);
+      // A command Claude Code left running still holds some as mount points: they, the private
+      // temp dir and its record (which names them) stay, tried again at this adapter's next start
+      // or close, and by the sweep once this host is gone (#391).
+      this.#held = releaseSessionResidue(
+        [...this.#held, { residue: s.placeholders, tmpDir: s.tmpDir }],
+        this.#opts.mountCheck,
+        this.#mountsUnknown,
+      );
       this.#setState(s, 'done');
       s.events.end();
       this.#sessions.delete(h.id);

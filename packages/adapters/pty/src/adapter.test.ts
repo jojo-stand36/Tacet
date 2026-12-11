@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { liveMountCheck } from '@tacet/adapter-claude-sdk/launch';
 import { ForkRefusedError, ProfileRefusedError, type SessionHandle } from '@tacet/core';
 import { repoStateDir } from '@tacet/core/node';
 import { EventTap } from '@tacet/core/testing';
@@ -290,6 +291,100 @@ describe('PtyAdapter (fake claude)', () => {
       rmSync(short, { recursive: true, force: true });
     }
   });
+
+  it.runIf(process.platform === 'linux')(
+    'keeps what a running command holds at close, and tries it again at each start and close (#391)',
+    async () => {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'bwrap'), '#!/bin/sh\n', { mode: 0o755 });
+      writeFileSync(join(bin, 'socat'), '#!/bin/sh\n', { mode: 0o755 });
+      const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+      try {
+        const wt = join(root, 'wt');
+        // Claude Code died mid-command: bubblewrap still holds `.github` for the command it ran.
+        let holding = true;
+        const adapter = make(
+          { PATH: bin },
+          {
+            subprocessScrub: true,
+            tmpRoot: short,
+            mountCheck: () => (p: string) => holding && p === join(wt, '.github'),
+          },
+        );
+        const a = await adapter.start({ cwd: wt });
+        const dirA = fake().opts.env.CLAUDE_CODE_TMPDIR as string;
+        writeFileSync(join(wt, '.github'), '');
+        writeFileSync(join(wt, '.bashrc'), '');
+        await adapter.close(a);
+        expect(existsSync(join(wt, '.bashrc'))).toBe(false);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        // Its record names this host, which runs on: no sweep would remove it.
+        expect(existsSync(dirA)).toBe(true);
+        expect(existsSync(`${dirA}.owner`)).toBe(true);
+        // Still held when the next session starts, so kept; gone by that session's close.
+        const b = await adapter.start({ cwd: wt });
+        expect(existsSync(dirA)).toBe(true);
+        holding = false;
+        await adapter.close(b);
+        expect(existsSync(join(wt, '.github'))).toBe(false);
+        expect(readdirSync(short)).toEqual([]);
+        // Kept at a close, then removed at the next start, before that session's snapshot.
+        const c = await adapter.start({ cwd: wt });
+        writeFileSync(join(wt, '.github'), '');
+        holding = true;
+        await adapter.close(c);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        holding = false;
+        const d = await adapter.start({ cwd: wt });
+        expect(existsSync(join(wt, '.github'))).toBe(false);
+        expect(readdirSync(short)).toHaveLength(2);
+        // Before that session's snapshot: its record does not count `.github` as there before.
+        const dirD = fake().opts.env.CLAUDE_CODE_TMPDIR as string;
+        const record = JSON.parse(readFileSync(`${dirD}.owner`, 'utf8'));
+        expect(record.residue.cwd).toBe(realpathSync(wt));
+        expect(record.residue.before).not.toContain('.github');
+        await adapter.close(d);
+        expect(readdirSync(short)).toEqual([]);
+      } finally {
+        rmSync(short, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform === 'linux')(
+    'warns once when it cannot tell what a running command holds, and keeps it all (#391)',
+    async () => {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'bwrap'), '#!/bin/sh\n', { mode: 0o755 });
+      writeFileSync(join(bin, 'socat'), '#!/bin/sh\n', { mode: 0o755 });
+      const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+      try {
+        const wt = join(root, 'wt');
+        const warnings: string[] = [];
+        const adapter = make(
+          { PATH: bin },
+          {
+            subprocessScrub: true,
+            tmpRoot: short,
+            mountCheck: () => liveMountCheck(() => undefined, 'linux'),
+            onWarning: (m: string) => warnings.push(m),
+          },
+        );
+        for (let i = 0; i < 2; i++) {
+          const h = await adapter.start({ cwd: wt });
+          writeFileSync(join(wt, '.github'), '');
+          await adapter.close(h);
+        }
+        expect(warnings).toEqual([expect.stringMatching(/can't read which files and folders/)]);
+        expect(existsSync(join(wt, '.github'))).toBe(true);
+        expect(readdirSync(short)).toHaveLength(4);
+      } finally {
+        rmSync(short, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('refuses what it cannot do safely', async () => {
     const cwd = join(root, 'wt');

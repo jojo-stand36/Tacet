@@ -467,6 +467,9 @@ describe('MiniConductor with git worktrees', () => {
       (cwd) => {
         writeFileSync(join(cwd, 'work.txt'), 'work\n');
         writeFileSync(join(cwd, 'package.json'), '');
+        // Mount points a sandbox that died mid-command leaves (#391): `.mcp.json` is protected
+        // config, but an empty one there is the sandbox's, neither committed nor asked about.
+        for (const f of ['.mcp.json', '.github', 'scripts']) writeFileSync(join(cwd, f), '');
       },
       undefined,
       // Verified at the commit: the checkout is at it, clean (#260 review).
@@ -488,8 +491,10 @@ describe('MiniConductor with git worktrees', () => {
     );
     expect(git(repo, ['log', '-1', '--format=%B', commit])).toContain(`Tacet-Task: ${sub}`);
     expect(git(repo, ['show', `${commit}:work.txt`])).toBe('work');
-    // The sandbox placeholder is not part of the work.
-    expect(() => git(repo, ['cat-file', '-e', `${commit}:package.json`])).toThrow();
+    // The sandbox placeholder is not part of the work, nor are its mount points (#391).
+    for (const f of ['package.json', '.mcp.json', '.github', 'scripts']) {
+      expect(() => git(repo, ['cat-file', '-e', `${commit}:${f}`]), f).toThrow();
+    }
     expect(data<{ commits: string[] }>(sub, 'task.result').at(-1)?.commits).toEqual([commit]);
     expect(data<{ message?: string }>(sub, 'task.status').at(-1)?.message).toBeUndefined();
     expect(
@@ -714,8 +719,11 @@ describe('MiniConductor with git worktrees', () => {
         type: 'worker.started',
         data: { sessionId, adapter, workspaceId: ws.id, baseCommit: base },
       });
-      // What the sandbox left, and what the Worker made.
-      for (const f of ['package.json', '.env', 'yarn.lock']) writeFileSync(join(ws.path, f), '');
+      // What the sandbox left (placeholders, and mount points of a command it died in, #391),
+      // and what the Worker made.
+      for (const f of ['package.json', '.env', 'yarn.lock', '.mcp.json', '.vscode', 'scripts']) {
+        writeFileSync(join(ws.path, f), '');
+      }
       mkdirSync(join(ws.path, 'node_modules', '.bin'), { recursive: true });
       writeFileSync(join(ws.path, '.gitmodules'), 'not empty\n');
       return ws.path;
@@ -742,7 +750,7 @@ describe('MiniConductor with git worktrees', () => {
     git(own, ['commit', '-q', '--allow-empty', '-m', 'mine'], workerGitEnv(ownWt));
     const d = start(() => undefined, undefined, undefined, { workspaces });
     await d.start();
-    for (const f of ['package.json', '.env', 'yarn.lock', 'node_modules']) {
+    for (const f of ['package.json', '.env', 'yarn.lock', 'node_modules', '.mcp.json', 'scripts']) {
       expect(existsSync(join(claude, f))).toBe(false);
       // Not a Claude sandbox: nothing of it is a placeholder.
       expect(existsSync(join(codex, f))).toBe(true);

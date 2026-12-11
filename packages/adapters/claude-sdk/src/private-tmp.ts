@@ -13,6 +13,14 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  liveMountCheck,
+  type MountCheck,
+  removeSandboxResidue,
+  residueFromRecord,
+  residueRecord,
+  type SandboxResidue,
+} from './placeholders.js';
 
 /**
  * Where Claude Code's Linux sandbox may write and leave placeholders, and how Tacet keeps that
@@ -82,10 +90,17 @@ const NAME = /^tacet-c-[A-Za-z0-9]{6}$/;
  */
 export const CLAUDE_TMP_BUDGET = 44;
 
-/** Who made a private temp dir: the host process, in this PID namespace. */
+/**
+ * Who made a private temp dir: the host process, in this PID namespace; and what the session's
+ * sandbox may leave elsewhere and what was there before it started, so that the sweep can remove
+ * it for a host that died (#391).
+ */
 interface TmpOwner {
   host: number;
   ns: string;
+  residue?: SandboxResidue;
+  /** Its residue reads back, but only for another HOME than the sweeping adapter's. */
+  otherHome?: boolean;
 }
 
 function pidNamespace(): string {
@@ -117,11 +132,13 @@ function uid(): number | undefined {
  * the sweep. Claude Code then keeps its own files and sandbox placeholders in
  * `<dir>/claude-<uid>`, apart from every other session's. No dir on any platform but Linux, where
  * this was not verified; none, with a warning, when that path would be longer than Claude's
- * budget (it would fall back to the shared dir anyway).
+ * budget (it would fall back to the shared dir anyway). `residue`, the session's snapshot, goes
+ * into the owner record, for the sweep to remove what a session whose host died left (#391).
  */
 export function makeClaudeTmpdir(
   root = tmpdir(),
   platform: NodeJS.Platform = process.platform,
+  residue?: SandboxResidue,
 ): { dir?: string; warning?: string } {
   if (platform !== 'linux') return {};
   const probe = join(root, `${PREFIX}XXXXXX`, `claude-${uid() ?? 0}`);
@@ -134,7 +151,12 @@ export function makeClaudeTmpdir(
   try {
     chmodSync(dir, 0o700);
     const tmp = `${dir}.owner.${process.pid}`;
-    writeFileSync(tmp, JSON.stringify({ host: process.pid, ns: pidNamespace() }), {
+    const record = {
+      host: process.pid,
+      ns: pidNamespace(),
+      ...(residue ? { residue: residueRecord(residue) } : {}),
+    };
+    writeFileSync(tmp, JSON.stringify(record), {
       mode: 0o600,
       flag: 'wx',
     });
@@ -145,6 +167,75 @@ export function makeClaudeTmpdir(
     throw err;
   }
   return { dir };
+}
+
+/** A session's residue and private temp dir, as a close leaves them for a later try (#391). */
+export interface HeldResidue {
+  residue?: SandboxResidue | undefined;
+  tmpDir?: string | undefined;
+  /**
+   * What an earlier try kept (its `skipped`, in `removeSandboxResidue`'s form): the only entries a
+   * later try removes, so an empty entry of a listed name made since that try is never taken for
+   * the session's. Absent: the whole snapshot (the first try, at close).
+   */
+  skipped?: readonly string[] | undefined;
+}
+
+/**
+ * For each session (one closing, and those an earlier close kept): remove what its sandbox left
+ * (`removeSandboxResidue`; for a kept session only the entries it kept, `skipped`) and, once
+ * nothing of it is held as a mount point and no mount point lies inside its private temp dir, that
+ * dir and its record (#391). The adapters call it at each close and at each start (before the new
+ * session's snapshot): a kept session's record names this host, which still runs, so no sweep
+ * removes it while the adapter lives. `mountCheck` gives one check for the whole call, which reads
+ * the mount tables once, and only if some session has something to remove or a dir to release.
+ * `onUnknown` is told when the mount tables could not be read (so everything was kept). Returns the
+ * sessions still held, for the next try. Never throws.
+ */
+export function releaseSessionResidue(
+  sessions: readonly HeldResidue[],
+  mountCheck: () => MountCheck = () => liveMountCheck(),
+  onUnknown?: () => void,
+): HeldResidue[] {
+  let check: MountCheck | undefined;
+  const kept: HeldResidue[] = [];
+  for (const s of sessions) {
+    let skipped: readonly string[] = [];
+    let held = false;
+    try {
+      check ??= mountCheck();
+      if (s.residue && s.skipped?.length !== 0) {
+        const only = s.skipped === undefined ? undefined : new Set(s.skipped);
+        skipped = removeSandboxResidue(s.residue, check, only).skipped;
+        held = skipped.length > 0;
+      }
+      if (!held && s.tmpDir) {
+        // A mount point inside it: a sandboxed command still runs there.
+        if (mountedUnder(check, s.tmpDir)) held = true;
+        else releaseClaudeTmpdir(s.tmpDir);
+      }
+    } catch {
+      // Kept for the next try, as it was: it only ever leaves an empty entry in place.
+      kept.push(s);
+      continue;
+    }
+    if (held) kept.push({ residue: s.residue, tmpDir: s.tmpDir, skipped });
+  }
+  if (check?.unknown?.()) onUnknown?.();
+  return kept;
+}
+
+/** Whether a mount point lies inside `dir` (by its real path), as `check` tells. Unknown: yes. */
+function mountedUnder(check: MountCheck, dir: string): boolean {
+  if (!check.under) return false;
+  let at: string;
+  try {
+    at = realpathSync(dir);
+  } catch {
+    // Gone: nothing can be mounted in it.
+    return false;
+  }
+  return check.under(at);
 }
 
 /** Remove a private temp dir, read-only placeholders included, then its record. Never throws. */
@@ -188,17 +279,46 @@ function removeTree(dir: string): void {
   }
 }
 
-/** The owner record of `dir`: only a regular file of this user's, never through a link. */
-function readOwner(dir: string, me: number | undefined): TmpOwner | undefined {
+/**
+ * The owner record of `dir`: only a regular file of this user's, never through a link. Its
+ * residue is checked against `home`, the sweeping adapter's HOME (`residueFromRecord`); one that
+ * would read back with its own recorded HOME instead is marked `otherHome`.
+ */
+function readOwner(
+  dir: string,
+  me: number | undefined,
+  home: string | undefined,
+): TmpOwner | undefined {
   try {
     const st = lstatSync(`${dir}.owner`);
     if (!st.isFile() || st.nlink !== 1 || (me !== undefined && st.uid !== me)) return undefined;
-    const o = JSON.parse(readFileSync(`${dir}.owner`, 'utf8')) as Partial<TmpOwner>;
-    if (!Number.isInteger(o.host) || typeof o.ns !== 'string') return undefined;
-    return o as TmpOwner;
+    const o = JSON.parse(readFileSync(`${dir}.owner`, 'utf8')) as {
+      host?: unknown;
+      ns?: unknown;
+      residue?: unknown;
+    };
+    if (typeof o.host !== 'number' || !Number.isInteger(o.host) || typeof o.ns !== 'string') {
+      return undefined;
+    }
+    const residue = o.residue === undefined ? undefined : residueFromRecord(o.residue, home);
+    // Refused only for its HOME: the adapter whose sessions run with that HOME can still clean it.
+    const otherHome =
+      o.residue !== undefined && !residue && residueFromRecord(o.residue, recordHome(o.residue));
+    return {
+      host: o.host,
+      ns: o.ns,
+      ...(residue ? { residue } : {}),
+      ...(otherHome ? { otherHome: true } : {}),
+    };
   } catch {
     return undefined;
   }
+}
+
+/** The HOME a residue record names, if it names one. */
+function recordHome(residue: unknown): string | undefined {
+  const dir = (residue as { home?: { dir?: unknown } | null } | null)?.home?.dir;
+  return typeof dir === 'string' ? dir : undefined;
 }
 
 /**
@@ -207,10 +327,27 @@ function readOwner(dir: string, me: number | undefined): TmpOwner | undefined {
  * record names a host in this PID namespace that is gone. A dir with no readable record, from
  * another namespace (or where either namespace is unknown), or whose host still runs is kept,
  * whatever its age. Only the host is checked: a Claude Code process that outlived its host (#127)
- * may still be writing in a dir this removes. A record whose dir is
- * gone goes too. Returns how many dirs were removed; never throws.
+ * may still be writing in a dir this removes. Before the dir goes, what that session's sandbox
+ * left in its checkout, the checkout's ancestors, the main checkout and HOME, as its record
+ * names, is removed by the rule of `removeSandboxResidue` (#391): a session whose host died never
+ * closed, so its close never did. The record is checked first (`residueFromRecord`: `home` is the
+ * HOME the sweeping adapter's sessions run with, which must be the record's). A residue that would
+ * pass but for its HOME keeps the dir and record, for the adapter whose sessions run with that
+ * HOME (a record with no HOME and a sweeper with one, or the reverse, alike); any other residue
+ * that does not pass is left alone and the dir goes. When an entry is kept because a sandboxed
+ * command still holds it as a mount point, or a mount point lies inside the dir, the dir and its
+ * record stay too, for a later sweep. The mount tables are read once for the whole sweep
+ * (`mountCheck`), and only if some dir is to go; `onUnknown` is told when they could not be read
+ * (so every such dir was kept). A record whose dir is gone goes too. Returns how many dirs were
+ * removed; never throws.
  */
-export function sweepClaudeTmpdirs(root = tmpdir()): number {
+export function sweepClaudeTmpdirs(
+  root = tmpdir(),
+  home?: string,
+  /** A check of which paths a live process holds as mount points; the live mount tables. */
+  mountCheck: () => MountCheck = () => liveMountCheck(),
+  onUnknown?: () => void,
+): number {
   let names: string[];
   try {
     names = readdirSync(root);
@@ -220,6 +357,7 @@ export function sweepClaudeTmpdirs(root = tmpdir()): number {
   const here = pidNamespace();
   const me = uid();
   let removed = 0;
+  let check: MountCheck | undefined;
   for (const name of names) {
     if (!name.startsWith(PREFIX)) continue;
     const path = join(root, name);
@@ -236,14 +374,27 @@ export function sweepClaudeTmpdirs(root = tmpdir()): number {
         continue;
       }
       if (!st.isDirectory()) continue;
-      const owner = readOwner(path, me);
+      const owner = readOwner(path, me, home);
       if (!owner?.ns || !here || owner.ns !== here || running(owner.host)) continue;
+      if (owner.otherHome) continue;
+      check ??= mountCheck();
+      if (owner.residue) {
+        try {
+          // A command still running holds some: the dir and its record stay for the next sweep.
+          if (removeSandboxResidue(owner.residue, check).skipped.length > 0) continue;
+        } catch {
+          // Only ever leaves an empty entry in place.
+        }
+      }
+      // A command still running mounts inside it: kept with its record for the next sweep.
+      if (mountedUnder(check, path)) continue;
       releaseClaudeTmpdir(path);
       if (!existsSync(path)) removed++;
     } catch {
       // Left for the next sweep.
     }
   }
+  if (check?.unknown?.()) onUnknown?.();
   return removed;
 }
 
