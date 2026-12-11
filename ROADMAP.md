@@ -108,6 +108,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **Resolve keychain secret references in config** — `feature` `P2` `claude`
 - [ ] **Resolve open questions when a task is canceled** — `feature` `P2` `either`
 - [ ] **Resume in-flight handoffs after a Mini-conductor restart** — `feature` `P2` `either`
+- [ ] **Sandbox residue sweeps keep everything while another process of the user's is exiting (mount check reads it as unknown)** — `P2` `claude`
 - [ ] **Scrub Worker tokens split across streamed message deltas** — `feature` `P2` `either`
 - [ ] **Standalone Claude Code handoff plugin (HandoffPacket + fresh session, no daemon)** — `feature` `P1` `claude`
 - [ ] **Standalone Mini-conductor control port: status and live attach over ADR-003 §4** — `feature` `P2` `claude`
