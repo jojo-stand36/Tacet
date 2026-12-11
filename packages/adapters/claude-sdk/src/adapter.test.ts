@@ -28,7 +28,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ClaudeSdkAdapter, type ClaudeSdkAdapterOptions, toPermissionResult } from './adapter.js';
 import { AuthRoutingError } from './auth.js';
 import { ownOwnerDirName } from './mcp-config.js';
-import { SCRUB_WRITE_ROOTS } from './narrow.js';
 import { liveMountCheck } from './placeholders.js';
 
 // Fake values only.
@@ -721,23 +720,12 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           // TMPDIR (and the network proxy's sockets) stay in a private dir in the temp root; the
           // sandbox's temp dir, which commands write, goes in HOME, which the read block hides.
           expect(env.TMPDIR).toMatch(new RegExp(`^${short}/tacet-c-[A-Za-z0-9]{6}$`));
-          // But a HOME in a scrub root other than /home (the temp dir, here as almost anywhere)
-          // gets no dir: one there would keep that root writable. The sandbox's temp dir stays
-          // in the temp root, which is left writable, and that is said (#393).
-          const homeRoot = SCRUB_WRITE_ROOTS.find(
-            (r) => existsSync(r) && `${home}/`.startsWith(`${realpathSync(r)}/`),
-          );
+          // Also in a HOME in a scrub root other than /home (the temp dir, here as almost
+          // anywhere): HOME stays writable, since bubblewrap makes mount points in it (#398).
           const inHome = env.CLAUDE_CODE_TMPDIR as string;
-          if (homeRoot) {
-            expect(inHome).toBe(env.TMPDIR);
-            expect(warnings).toContainEqual(
-              expect.stringMatching(/^HOME .* stays writable instead/),
-            );
-          } else {
-            expect(inHome).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
-            expect(statSync(inHome).mode & 0o777).toBe(0o700);
-            expect(existsSync(`${inHome}.owner`)).toBe(true);
-          }
+          expect(inHome).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
+          expect(statSync(inHome).mode & 0o777).toBe(0o700);
+          expect(existsSync(`${inHome}.owner`)).toBe(true);
           const settings = opts.settings as {
             permissions: Record<string, unknown>;
             sandbox: { filesystem: { allowRead: string[]; denyWrite: string[] } };
@@ -747,11 +735,14 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           expect(settings.sandbox.filesystem.allowRead.sort()).toEqual(
             [tool, join(home, '.tool')].sort(),
           );
-          // The checkout is under the temp dir here: that root stays writable, and is named.
+          // The checkout is under the temp dir here: `/tmp` is sticky, its entries come and go, so
+          // it stays writable whole, and is named (#398).
           if (realpathSync(tmpdir()).startsWith('/tmp/') || realpathSync(tmpdir()) === '/tmp') {
             expect(settings.sandbox.filesystem.denyWrite).not.toContain('/tmp');
-            expect(warnings.filter((w) => !w.startsWith('HOME '))).toEqual([
-              expect.stringMatching(/can still write anywhere in \/tmp: it holds the checkout/),
+            expect(warnings).toEqual([
+              expect.stringMatching(
+                /can still write anywhere in \/tmp: anyone may make and remove entries there/,
+              ),
             ]);
           }
           if (existsSync('/var')) expect(settings.sandbox.filesystem.denyWrite).toContain('/var');
