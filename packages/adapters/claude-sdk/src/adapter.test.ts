@@ -556,6 +556,8 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
         hostTokenFile: join(root, 'no-host-token'),
         tmpRoot: short,
         onWarning: (m) => warnings.push(m),
+        // No Bash: the private temp dir alone, without the narrowing (#393, tested below).
+        fileToolsOnly: true,
         ...extra,
       });
 
@@ -688,11 +690,70 @@ describe('ClaudeSdkAdapter (stubbed SDK)', () => {
           hostTokenFile: join(root, 'no-host-token'),
           tmpRoot: long,
           onWarning: (m) => warnings.push(m),
+          fileToolsOnly: true,
         });
         await adapter.start({ cwd: join(root, 'wt') });
         expect(stub.calls[0]?.env?.CLAUDE_CODE_TMPDIR).toBeUndefined();
         expect(warnings).toEqual([expect.stringMatching(/too long/)]);
         expect(readdirSync(long)).toEqual([]);
+      },
+    );
+
+    it.runIf(process.platform === 'linux')(
+      "narrows a session that may run Bash: the sandbox's temp dir in HOME, read block on (#393)",
+      async () => {
+        // HOME short enough for `<HOME>/.tacet-c-XXXXXX/claude-<uid>` to fit Claude's budget.
+        const home = realpathSync(mkdtempSync(join(tmpdir(), 'h-')));
+        try {
+          const tool = join(home, 'tool', 'bin');
+          mkdirSync(tool, { recursive: true });
+          const stub = stubQuery();
+          const warnings: string[] = [];
+          const adapter = sandboxed(stub, warnings, {
+            fileToolsOnly: false,
+            baseEnv: { PATH: `${bin}:${tool}`, ANTHROPIC_API_KEY: FAKE_KEY, HOME: home },
+          });
+          const h = await adapter.start({ cwd: join(root, 'wt') });
+          const opts = stub.calls[0] ?? {};
+          const env = opts.env ?? {};
+          // TMPDIR (and the network proxy's sockets) stay in a private dir in the temp root; the
+          // sandbox's temp dir, which commands write, goes in HOME, which the read block hides.
+          expect(env.TMPDIR).toMatch(new RegExp(`^${short}/tacet-c-[A-Za-z0-9]{6}$`));
+          const inHome = env.CLAUDE_CODE_TMPDIR as string;
+          expect(inHome).toMatch(new RegExp(`^${home}/\\.tacet-c-[A-Za-z0-9]{6}$`));
+          expect(statSync(inHome).mode & 0o777).toBe(0o700);
+          expect(existsSync(`${inHome}.owner`)).toBe(true);
+          const settings = opts.settings as {
+            permissions: Record<string, unknown>;
+            sandbox: { filesystem: { allowRead: string[]; denyWrite: string[] } };
+          };
+          expect(settings.permissions).toEqual({ blockReadsOutsideWorkingDirectories: true });
+          // The toolchain on PATH under HOME, and its prefix, re-opened read-only.
+          expect(settings.sandbox.filesystem.allowRead.sort()).toEqual(
+            [tool, join(home, 'tool')].sort(),
+          );
+          // The checkout is under the temp dir here: that root stays writable, and is named.
+          if (realpathSync(tmpdir()).startsWith('/tmp/') || realpathSync(tmpdir()) === '/tmp') {
+            expect(settings.sandbox.filesystem.denyWrite).not.toContain('/tmp');
+            expect(warnings).toEqual([
+              expect.stringMatching(/can still write anywhere in \/tmp: it holds the checkout/),
+            ]);
+          }
+          if (existsSync('/var')) expect(settings.sandbox.filesystem.denyWrite).toContain('/var');
+          await adapter.close(h);
+          expect(readdirSync(short)).toEqual([]);
+          expect(readdirSync(home)).toEqual(['tool']);
+          // A session without Bash gets neither.
+          const plain = stubQuery();
+          await sandboxed(plain, [], {
+            baseEnv: { PATH: bin, ANTHROPIC_API_KEY: FAKE_KEY, HOME: home },
+          }).start({ cwd: join(root, 'wt') });
+          expect(plain.calls[0]?.settings).toBeUndefined();
+          expect(plain.calls[0]?.env?.CLAUDE_CODE_TMPDIR).toBe(plain.calls[0]?.env?.TMPDIR);
+          expect(readdirSync(home)).toEqual(['tool']);
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
       },
     );
 

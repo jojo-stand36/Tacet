@@ -13,6 +13,15 @@ export {
 export { removeClaudeConfigDir, repoOf, sweepClaudeConfigDirs } from './config-dirs.js';
 export { removeMcpConfig, writeMcpConfig } from './mcp-config.js';
 export {
+  type NarrowedSandbox,
+  narrowedSandbox,
+  READ_BLOCK_ROOTS,
+  SCRUB_WRITE_ROOTS,
+  type SessionSandbox,
+  sessionSandbox,
+  toolchainReads,
+} from './narrow.js';
+export {
   ANCESTOR_PLACEHOLDERS,
   CHECKOUT_RESIDUE,
   HOME_PLACEHOLDERS,

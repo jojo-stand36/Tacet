@@ -1,15 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   authEnv,
   claudeEnvAllow,
-  claudeTmpEnv,
   type HeldResidue,
   type MountCheck,
-  makeClaudeTmpdir,
   refuseSharedCwd,
   releaseClaudeTmpdir,
   releaseSessionResidue,
@@ -18,6 +16,8 @@ import {
   residueSnapshot,
   SANDBOX_ENV,
   type SandboxResidue,
+  type SessionSandbox,
+  sessionSandbox,
   sweepClaudeConfigDirs,
   sweepClaudeTmpdirs,
   withSubprocessScrub,
@@ -196,6 +196,8 @@ interface Session {
   placeholders: SandboxResidue | undefined;
   /** Under the scrub: its private temp dir, removed at close (#326). */
   tmpDir: string | undefined;
+  /** Under the scrub, when it may run Bash: its second private dir, in HOME, removed at close (#393). */
+  sandboxTmpDir: string | undefined;
   hookKey: string;
   files: string[];
   approvals: Map<string, PendingApproval>;
@@ -365,6 +367,10 @@ export class PtyAdapter implements AgentAdapter {
       // for the user's; its records must name the HOME this adapter's sessions run with (#391).
       this.#sweptTmp = true;
       sweepClaudeTmpdirs(this.#opts.tmpRoot, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
+      // Those of sessions that may run Bash are in HOME (#393).
+      if (env.HOME && isAbsolute(env.HOME)) {
+        sweepClaudeTmpdirs(env.HOME, env.HOME, this.#opts.mountCheck, this.#mountsUnknown);
+      }
     }
     // What earlier sessions' commands still held at close: tried again before this snapshot (#391).
     this.#held = releaseSessionResidue(this.#held, this.#opts.mountCheck, this.#mountsUnknown);
@@ -402,8 +408,11 @@ export class PtyAdapter implements AgentAdapter {
     // A new session that fails to start leaves no directory; a resumed one keeps its own. Its
     // private temp dir goes either way.
     let tmpDir: string | undefined;
+    let sandboxTmpDir: string | undefined;
+    let narrowing: SessionSandbox['settings'];
     const dropDir = () => {
       if (tmpDir) releaseClaudeTmpdir(tmpDir);
+      if (sandboxTmpDir) releaseClaudeTmpdir(sandboxTmpDir);
       if (!opts.resume) removeClaudeConfigDir(root, vendorSessionId);
     };
     try {
@@ -413,14 +422,23 @@ export class PtyAdapter implements AgentAdapter {
       });
       if (scrub) {
         // Claude Code's own temp files and the sandbox's placeholders in a dir of this
-        // session's, not the shared temp dir (#326).
+        // session's, not the shared temp dir (#326). Interactive Claude Code always offers Bash
+        // (Tacet decides each call, #206), so its write roots are narrowed and the sandbox's temp
+        // dir, which its commands write, is in HOME (#393).
         // Its record names what the sandbox may leave, for the sweep after a crash (#391).
-        const made = makeClaudeTmpdir(this.#opts.tmpRoot, undefined, placeholders);
-        if (made.warning) this.#opts.onWarning?.(made.warning);
-        if (made.dir) {
-          tmpDir = made.dir;
-          Object.assign(env, claudeTmpEnv(made.dir));
-        }
+        const made = sessionSandbox({
+          bash: true,
+          cwd,
+          home: env.HOME,
+          env,
+          root: this.#opts.tmpRoot,
+          residue: placeholders,
+        });
+        for (const w of made.warnings) this.#opts.onWarning?.(w);
+        tmpDir = made.tmpDir;
+        sandboxTmpDir = made.sandboxTmpDir;
+        Object.assign(env, made.env);
+        narrowing = made.settings;
       }
     } catch (err) {
       dropDir();
@@ -461,7 +479,7 @@ export class PtyAdapter implements AgentAdapter {
       const forward = `${shellQuote(process.execPath)} ${shellQuote(forwardScript())} ${shellQuote(hookFile)}`;
       const settingsPath = writeSessionFile(
         `${handle.id}.settings.json`,
-        JSON.stringify(claudeHookSettings({ forward })),
+        JSON.stringify({ ...claudeHookSettings({ forward }), ...narrowing }),
         fileOpts,
       );
       files.push(settingsPath);
@@ -522,6 +540,7 @@ export class PtyAdapter implements AgentAdapter {
         secrets,
         placeholders,
         tmpDir,
+        sandboxTmpDir,
         hookKey: reg.key,
         files,
         approvals: new Map(),
@@ -697,7 +716,10 @@ export class PtyAdapter implements AgentAdapter {
     // dir and its record (which names them) stay, tried again at this adapter's next start or
     // close, and by the sweep once this host is gone (#391).
     this.#held = releaseSessionResidue(
-      [...this.#held, { residue: s.placeholders, tmpDir: s.tmpDir }],
+      [
+        ...this.#held,
+        { residue: s.placeholders, tmpDir: s.tmpDir, sandboxTmpDir: s.sandboxTmpDir },
+      ],
       this.#opts.mountCheck,
       this.#mountsUnknown,
     );
