@@ -285,6 +285,36 @@ for (const c of CASES) {
     );
 
     it.runIf(c.name === 'claude-agent-acp')(
+      'sends the cost it declares, before each turn’s token counts, which come marked covered (#420)',
+      { timeout: 120_000 },
+      async () => {
+        // The P0 `usage` probe above fails a declared cost that never comes, and one sent while
+        // none is declared.
+        expect(adapter.capabilities().usage.cost).toBe('estimated');
+        const cwd = join(root, 'wt-420');
+        mkdirSync(cwd, { recursive: true });
+        const h = await adapter.start({ cwd });
+        const tap = new EventTap(adapter.events(h));
+        for (const word of ['SAY cost420a', 'SAY cost420b']) {
+          const from = tap.events.length;
+          await adapter.send(h, { text: word });
+          const end = await tap.waitFor(
+            (e) => e.t === 'status' && e.state === 'idle',
+            60_000,
+            from + 1,
+          );
+          const usage = tap.events.slice(from, end.index).filter((e) => e.t === 'usage');
+          const cost = usage.findIndex((u) => u.t === 'usage' && (u.costUsd ?? 0) > 0);
+          const tokens = usage.findIndex((u) => u.t === 'usage' && u.inputTokens > 0);
+          expect(cost, word).toBeGreaterThanOrEqual(0);
+          expect(tokens, word).toBeGreaterThan(cost);
+          expect(usage[tokens], word).toMatchObject({ costUsd: 0 });
+        }
+        await adapter.close(h);
+      },
+    );
+
+    it.runIf(c.name === 'claude-agent-acp')(
       'asks Tacet about every read and search inside the checkout (#214)',
       { timeout: 240_000 },
       async () => {

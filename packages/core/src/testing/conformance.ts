@@ -233,6 +233,9 @@ const PROBES: Probe[] = [
         const withCost = usage.some((e) => e.t === 'usage' && e.costUsd !== undefined);
         if (u.cost !== 'none' && !withCost)
           return drift(`declares cost=${u.cost} but sent no costUsd`);
+        // A cost sent while none is declared (#420): the Mini-conductor would ask about a model
+        // whose cost is known, and the declaration hides what the ledger counts.
+        if (u.cost === 'none' && withCost) return drift('declares cost=none but sent costUsd');
         return pass(`${usage.length} usage event(s)`);
       }),
   },
