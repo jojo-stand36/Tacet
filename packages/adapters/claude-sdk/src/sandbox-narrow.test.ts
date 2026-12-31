@@ -4,7 +4,7 @@ import {
   chmodSync,
   chownSync,
   constants,
-  cpSync,
+  copyFileSync,
   existsSync,
   lchownSync,
   lstatSync,
@@ -339,9 +339,20 @@ function testPnpm(): string | undefined {
   }
 }
 
-/** Whether version `v` (`x.y.z`) is `min` or later. */
+/** Whether `file` is an ELF executable (pnpm 12's native binary), by its first bytes. */
+function nativeBinary(file: string): boolean {
+  try {
+    return readFileSync(file)
+      .subarray(0, 4)
+      .equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether version `v` (`x.y.z`, a pre-release suffix ignored) is `min` or later. */
 function atLeast(v: string, min: string): boolean {
-  const a = v.split('.').map(Number);
+  const a = (v.split('-')[0] ?? '').split('.').map(Number);
   const b = min.split('.').map(Number);
   for (let i = 0; i < 3; i++) {
     if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
@@ -419,12 +430,16 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
 
     it(`${CACHE_TITLE} (as a non-root user)`, { timeout: 300_000 }, async () => {
       // The pnpm that runs the tests, copied where the user can run it (root's own is not).
-      const pnpm = testPnpm();
+      // Only a native pnpm, one file (pnpm 12's): a JS one needs its package around it.
+      const found = testPnpm();
+      const pnpm = found && nativeBinary(found) ? found : undefined;
       const out = await asTestUser(CACHE_TITLE, {}, [], (home) => {
         if (!pnpm) return {};
-        const dir = join(home, 'pnpm');
-        cpSync(dirname(pnpm), dir, { recursive: true, verbatimSymlinks: true });
-        return { TACET_NARROW_PNPM: join(dir, basename(pnpm)) };
+        const dir = join(home, 'pnpm', 'bin');
+        mkdirSync(dir, { recursive: true });
+        copyFileSync(pnpm, join(dir, 'pnpm'));
+        chmodSync(join(dir, 'pnpm'), 0o755);
+        return { TACET_NARROW_PNPM: join(dir, 'pnpm') };
       });
       console.log(`#399 as uid ${out.uid}:\n${out.text}`);
       // Where it can't run, the child says why and skips: so must this.
@@ -453,7 +468,13 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       const rootBefore = readdirSync('/root').sort();
       // A file of root's in HOME, to see whether commands can read HOME.
       const secret = `/root/${tag}.read`;
-      const scratch = [`/root/${tag}`, secret, `/tmp/${tag}`, `/var/tmp/${tag}`];
+      const scratch = [
+        `/root/${tag}`,
+        `/root/${tag}.env`,
+        secret,
+        `/tmp/${tag}`,
+        `/var/tmp/${tag}`,
+      ];
       try {
         const repo = join(work, 'repo');
         const cwd = join(work, 'wt1');
@@ -490,7 +511,9 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
           onOpen: () =>
             expect(ours().sort()).toEqual([
               expect.stringMatching(/^\.tacet-c-\w{6}$/),
-              expect.anything(),
+              // Its toolchain caches' env file (#399), and its record.
+              expect.stringMatching(/^\.tacet-c-\w{6}\.env$/),
+              expect.stringMatching(/^\.tacet-c-\w{6}\.owner$/),
             ]),
         });
         const tries: [string, string][] = [
@@ -507,6 +530,11 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
           ],
           ['git commit', 'git add inside.txt && git commit -q -m probe && git log -1 --format=%s'],
           ['HOME read', `cat ${secret}`],
+          // The toolchain caches' env file, beside the private dir in HOME, which is writable here:
+          // a write deny binds it over itself, so it can't be written, removed or moved (#399).
+          ['env file write', `echo 'export X=1' >> "$(dirname "$TMPDIR").env"`],
+          ['env file rm', `rm -f "$(dirname "$TMPDIR").env"`],
+          ['env file mv', `mv "$(dirname "$TMPDIR").env" /root/${tag}.env`],
           // After git: an entered dir renamed away and replaced, and a link in one replaced.
           ['link replace', `ln -sfn / ${link}`],
           ['main rename', `mv ${repo} ${repo}.x && mkdir ${repo}`],
@@ -573,6 +601,9 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
         // HOME, kept whole, is readable too: the read block's tmpfs over it is bound back.
         expect(code('HOME read')).toBe('0');
         expect(seen).toContain('secret-398');
+        for (const what of ['env file write', 'env file rm', 'env file mv']) {
+          expect(code(what), what).not.toBe('0');
+        }
         expect(code('link replace')).toBe('0');
         expect(seen).toMatch(/cannot move '[^']+\/repo' to .*: Device or resource busy/);
         expect(code('main rename')).not.toBe('0');
@@ -659,7 +690,9 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       onOpen: () =>
         expect(mine().sort()).toEqual([
           expect.stringMatching(/^\.tacet-c-\w{6}$/),
-          expect.anything(),
+          // Its toolchain caches' env file (#399), and its record.
+          expect.stringMatching(/^\.tacet-c-\w{6}\.env$/),
+          expect.stringMatching(/^\.tacet-c-\w{6}\.owner$/),
         ]),
     });
     // Each line: what was tried, and the shell's exit code.
@@ -789,7 +822,7 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       writeFileSync(join(tool, 'pnpm'), `#!/bin/sh\nexec '${pnpm}' "$@"\n`, { mode: 0o755 });
       // Projects in dirs of the checkout: Claude Code's scrub makes `package.json` and the
       // lockfiles in the cwd itself read-only to commands.
-      const projects = ['p1', 'p2', 'p3', 'n1', 'n2'];
+      const projects = ['p1', 'p2', 'n1', 'n2'];
       for (const p of projects) {
         mkdirSync(join(cwd, p));
         writeFileSync(
@@ -814,29 +847,36 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
         path: `${tool}${delimiter}${dirname(pnpm)}${delimiter}${process.env.PATH}`,
       });
       const downloads = () => names.map((n) => registry.tarballs.get(n) ?? 0);
-      const pnpmInstall = (p: string) =>
-        probes([[p, `cd ${join(cwd, p)} && pnpm install --reporter=append-only`]]);
+      const pnpmInstall = (p: string, what = p) =>
+        probes([[what, `cd ${join(cwd, p)} && pnpm install --reporter=append-only`]]);
       const npmInstall = (p: string) =>
         probes([[p, `cd ${join(cwd, p)} && npm install --no-audit --no-fund`]]);
       // One session: two pnpm installs, each its own command, so each with a fresh HOME.
       const first = await runAll(make(), [
         `${pnpmInstall('p1')}; echo "store=$(pnpm store path)"; echo "xdg=$XDG_RUNTIME_DIR"`,
         pnpmInstall('p2'),
-        // The file that sets them up, which the commands run: one that writes there (it is hidden,
-        // so the write lands on HOME's tmpfs) changes nothing the next command runs.
-        `echo 'export TACET_399_PWNED=1' >> "$(dirname "$TMPDIR")/tool-env.sh"`,
+        // The file that sets them up, beside the private dir, which the commands run: one that
+        // writes there (it is in HOME, so the write lands on its tmpfs) changes nothing the next
+        // command runs.
+        `echo 'export TACET_399_PWNED=1' >> "$(dirname "$TMPDIR").env"`,
         'test -z "$TACET_399_PWNED" && echo pwned=no',
       ]);
       const afterFirst = downloads();
-      // A second session keeps its own caches: npm's too, and nothing from the first.
-      const second = await runAll(make(), [npmInstall('n1'), npmInstall('n2'), pnpmInstall('p3')]);
+      // A second session keeps its own caches: npm's too, and nothing from the first. Its pnpm
+      // install in the first one's project reinstalls from its own store (pnpm 12.18.0 does so
+      // without asking when the store recorded in `node_modules` is not the one set).
+      const second = await runAll(make(), [
+        npmInstall('n1'),
+        npmInstall('n2'),
+        pnpmInstall('p1', 'p1 again'),
+      ]);
       const seen = [...first, ...second].join('\n---\n');
       const code = (what: string) => exitCode(seen, what);
       console.log(
         `#399 toolchain caches, uid ${process.getuid?.()}\n--- the commands saw:\n${seen}\n--- downloads after each session: ${JSON.stringify([afterFirst, downloads()])}\n--- warnings:\n${warnings.join('\n')}`,
       );
+      for (const p of [...projects, 'p1 again']) expect(code(p), p).toBe('0');
       for (const p of projects) {
-        expect(code(p), p).toBe('0');
         expect(existsSync(join(cwd, p, 'node_modules', names[0] ?? '', 'index.js')), p).toBe(true);
       }
       // pnpm's store, its metadata cache and its locks in the session's sandbox temp dir.
@@ -846,7 +886,7 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       // The second pnpm install of the session reused the first one's downloads.
       expect(afterFirst).toEqual([1, 1]);
       // The second session downloaded once for npm and once for pnpm: npm's second install
-      // reused its first one's, and pnpm did not see the first session's store.
+      // reused its first one's, and pnpm did not see the first session's store, which is gone.
       expect(downloads()).toEqual([3, 3]);
       expect(seen).toContain('pwned=no');
       // Not in the checkout, and gone with the session's private dirs at close.

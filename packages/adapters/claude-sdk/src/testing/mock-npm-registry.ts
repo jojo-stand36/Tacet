@@ -59,8 +59,16 @@ export async function startMockNpmRegistry(names: readonly string[]): Promise<Mo
   const metadata = new Map<string, number>();
   let base = '';
   const server: Server = createServer((req, res) => {
-    const path = decodeURIComponent((req.url ?? '/').split('?')[0] ?? '/');
-    const file = /^\/([^/]+)\/-\/([^/]+)-1\.0\.0\.tgz$/.exec(path);
+    let path: string;
+    try {
+      path = decodeURIComponent((req.url ?? '/').split('?')[0] ?? '/');
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end('{"error":"bad url"}');
+      return;
+    }
+    // `/<name>/-/<file>.tgz`, a scoped `<name>` (`@scope/name`) included.
+    const file = /^\/((?:@[^/]+\/)?[^/]+)\/-\/([^/]+)-1\.0\.0\.tgz$/.exec(path);
     if (file?.[1] && tgz.has(file[1])) {
       const name = file[1];
       tarballs.set(name, (tarballs.get(name) ?? 0) + 1);
@@ -85,7 +93,7 @@ export async function startMockNpmRegistry(names: readonly string[]): Promise<Mo
               version: '1.0.0',
               main: 'index.js',
               dist: {
-                tarball: `${base}${name}/-/${name}-1.0.0.tgz`,
+                tarball: `${base}${name}/-/${name.split('/').pop()}-1.0.0.tgz`,
                 shasum: createHash('sha1').update(body).digest('hex'),
                 integrity: `sha512-${createHash('sha512').update(body).digest('base64')}`,
               },

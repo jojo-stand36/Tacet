@@ -69,6 +69,8 @@ describe('local ports (#259)', () => {
         'packages/adapters/acp/src/testing/mock-gemini-api.ts',
         'packages/adapters/claude-sdk/src/testing/mock-messages-api.ts',
         'packages/adapters/codex-app-server/src/testing/mock-responses-api.ts',
+        // Test only: a local stand-in for the npm registry, no token, imported by tests alone (#399).
+        'packages/adapters/claude-sdk/src/testing/mock-npm-registry.ts',
       ].sort(),
     );
   });
