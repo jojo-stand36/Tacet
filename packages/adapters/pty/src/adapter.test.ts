@@ -384,7 +384,8 @@ describe('PtyAdapter (fake claude)', () => {
         holding = false;
         const d = await adapter.start({ cwd: wt });
         expect(existsSync(join(wt, '.github'))).toBe(false);
-        expect(readdirSync(short)).toHaveLength(2);
+        // Its private dir, its record and its toolchain caches' env file (#399).
+        expect(readdirSync(short)).toHaveLength(3);
         // Before that session's snapshot: its record does not count `.github` as there before.
         const dirD = fake().opts.env.CLAUDE_CODE_TMPDIR as string;
         const record = JSON.parse(readFileSync(`${dirD}.owner`, 'utf8'));
@@ -428,7 +429,8 @@ describe('PtyAdapter (fake claude)', () => {
           expect.stringMatching(/can't read which files and folders/),
         ]);
         expect(existsSync(join(wt, '.github'))).toBe(true);
-        expect(readdirSync(short)).toHaveLength(4);
+        // Each session's private dir, record and toolchain caches' env file (#399).
+        expect(readdirSync(short)).toHaveLength(6);
       } finally {
         rmSync(short, { recursive: true, force: true });
       }

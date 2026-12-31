@@ -204,7 +204,8 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
     try {
       const h = await adapter.start({ cwd });
       // Made on Linux only (#326: macOS unverified).
-      const own = readdirSync(short).filter((n) => !n.endsWith('.owner'));
+      // Not its record, nor its toolchain caches' env file (#399).
+      const own = readdirSync(short).filter((n) => !n.endsWith('.owner') && !n.endsWith('.env'));
       expect(own).toHaveLength(process.platform === 'linux' ? 1 : 0);
       const priv = join(short, own[0] ?? '');
       let seen = '';
@@ -407,7 +408,8 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
           for (const p of SANDBOX_MOUNT_POINTS) expect(existsSync(join(cwd, p)), p).toBe(true);
           if (kind === 'linked worktree') expect(existsSync(lock)).toBe(true);
           const kept = readdirSync(short);
-          expect(kept).toHaveLength(2);
+          // The dir, its record and its toolchain caches' env file (#399).
+          expect(kept).toHaveLength(3);
           // The command ends; the host is taken for gone, so the next sweep removes the rest.
           for (const p of held) {
             try {

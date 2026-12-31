@@ -95,6 +95,12 @@ const HIDDEN_NAME = /^\.tacet-c-[A-Za-z0-9]{6}$/;
 export const CLAUDE_TMP_BUDGET = 44;
 
 /**
+ * The suffix of the file beside a narrowed session's private dir (`<dir>.env`) that its
+ * `CLAUDE_ENV_FILE` names (#399): removed with the dir, and by the sweep once the dir is gone.
+ */
+export const CLAUDE_TMP_ENV = '.env';
+
+/**
  * Who made a private temp dir: the host process, in this PID namespace; and what the session's
  * sandbox may leave elsewhere and what was there before it started, so that the sweep can remove
  * it for a host that died (#391).
@@ -221,9 +227,9 @@ export function releaseSessionResidue(
         held = skipped.length > 0;
       }
       const dirs = [s.tmpDir, s.sandboxTmpDir].filter((d): d is string => d !== undefined);
-      // A mount point inside one: a sandboxed command still runs there.
+      // A mount point inside one, or its env file one (#399): a sandboxed command still runs.
       const c = check;
-      if (!held && dirs.some((d) => mountedUnder(c, d))) held = true;
+      if (!held && dirs.some((d) => mountedUnder(c, d) || envMounted(c, d))) held = true;
       if (!held) for (const d of dirs) releaseClaudeTmpdir(d);
     } catch {
       // Kept for the next try, as it was: it only ever leaves an empty entry in place.
@@ -251,14 +257,30 @@ function mountedUnder(check: MountCheck, dir: string): boolean {
   return check.under(at);
 }
 
-/** Remove a private temp dir, read-only placeholders included, then its record. Never throws. */
+/** Whether the env file beside `dir` (#399) is a mount point, as `check` tells. */
+function envMounted(check: MountCheck, dir: string): boolean {
+  let at: string;
+  try {
+    at = realpathSync(dir);
+  } catch {
+    return false;
+  }
+  return check(`${at}${CLAUDE_TMP_ENV}`);
+}
+
+/**
+ * Remove a private temp dir, read-only placeholders included, then the env file beside it (#399)
+ * and its record. Never throws.
+ */
 export function releaseClaudeTmpdir(dir: string): void {
   removeTree(dir);
   if (existsSync(dir)) return;
-  try {
-    rmSync(`${dir}.owner`, { force: true });
-  } catch {
-    // Left for the sweep: a record whose dir is gone.
+  for (const beside of [CLAUDE_TMP_ENV, '.owner']) {
+    try {
+      rmSync(`${dir}${beside}`, { force: true });
+    } catch {
+      // Left for the sweep: a file whose dir is gone.
+    }
   }
 }
 
@@ -353,7 +375,7 @@ function recordHome(residue: unknown): string | undefined {
  * command still holds it as a mount point, or a mount point lies inside the dir, the dir and its
  * record stay too, for a later sweep. The mount tables are read once for the whole sweep
  * (`mountCheck`), and only if some dir is to go; `onUnknown` is told when they could not be read
- * (so every such dir was kept). A record whose dir is gone goes too. Returns how many dirs were
+ * (so every such dir was kept). A record or env file whose dir is gone goes too. Returns how many dirs were
  * removed; never throws.
  */
 export function sweepClaudeTmpdirs(
@@ -383,13 +405,12 @@ export function sweepClaudeTmpdirs(
     try {
       const st = lstatSync(path);
       if (me !== undefined && st.uid !== me) continue;
-      const base = name.endsWith('.owner') ? name.slice(0, -'.owner'.length) : name;
+      const beside = ['.owner', CLAUDE_TMP_ENV].find((x) => name.endsWith(x));
+      const base = beside ? name.slice(0, -beside.length) : name;
       if (!pattern.test(base)) continue;
       if (name !== base) {
-        // An owner record whose dir is gone.
-        if (name === `${base}.owner` && st.isFile() && !existsSync(join(root, base))) {
-          rmSync(path, { force: true });
-        }
+        // An owner record, or an env file (#399), whose dir is gone.
+        if (st.isFile() && !existsSync(join(root, base))) rmSync(path, { force: true });
         continue;
       }
       if (!st.isDirectory()) continue;
@@ -405,8 +426,9 @@ export function sweepClaudeTmpdirs(
           // Only ever leaves an empty entry in place.
         }
       }
-      // A command still running mounts inside it: kept with its record for the next sweep.
-      if (mountedUnder(check, path)) continue;
+      // A command still running mounts inside it, or on its env file (#399): kept with its
+      // record for the next sweep.
+      if (mountedUnder(check, path) || envMounted(check, path)) continue;
       releaseClaudeTmpdir(path);
       if (!existsSync(path)) removed++;
     } catch {
