@@ -1943,6 +1943,18 @@
       "body": "Preserve tokens and quality with automatic fresh-session handoffs and role-based model tiers.\n\n### Tasks\n- [ ] All M3 issues\n\n### Acceptance criteria\n- Long task (> 2 context windows) completes with handoffs and no human intervention\n\n_See docs/ARCHITECTURE.md and docs/RESEARCH.md for context._"
     },
     {
+      "title": "ACP adapter: name the model of claude-agent-acp's usage from `_meta[\"_claude/model\"]`",
+      "milestone": "M3 · Context handoff & cost tiering",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:cost",
+        "priority:p1",
+        "agent:either"
+      ],
+      "body": "Follow-up from #414. claude-agent-acp puts the model a turn's usage belongs to only in `_meta[\"_claude/model\"]` on its `usage_update`, since ACP's `usage_update` has no model field: `attachUsageModel` (the last assistant message's model) in `dist/acp-agent.js` of the pinned 0.101.0 and `dist/v1/acp-agent.js` of 0.120.1, read 2026-12-31. The ACP adapter's `updateToEvents` and `turnUsage` (`packages/adapters/acp/src/turn-v1.ts`) read no `_meta`, and the prompt response's token counts name no model, so the ledger falls back to the session's model. A Worker started with no model has none (claude-agent-acp then runs Claude Code's default), so its tokens are counted unpriced, under `unknown`, wherever no reported cost covers them.\n\n### Tasks\n- [ ] Read a string `_meta[\"_claude/model\"]` from `usage_update`, keep it for the session, and put it on the turn's usage events, the prompt response's token counts included\n- [ ] Unit-test the mapping with a `usage_update` and a prompt response as claude-agent-acp sends them, and check against the pinned claude-agent-acp in `vendor-acp.conformance.test.ts` (mock Messages API) that the model comes through\n- [ ] Record the `_meta` key, with the versions read and the date, in the matrix's \"Claude ACP adapter\" row\n\n### Acceptance criteria\n- A claude-acp session started with no model emits usage events that name the model Claude Code ran (conformance test against the pinned binary)\n- An agent that sends no `_meta` model maps as before (test)\n\n_See docs/adapters/capability-matrix.md (\"Claude ACP adapter\", \"Model API prices (#35)\") and packages/adapters/acp/src/turn-v1.ts._"
+    },
+    {
       "title": "Automatic handoff: thresholds, packet generation, validation, reseed",
       "milestone": "M3 · Context handoff & cost tiering",
       "labels": [
@@ -1997,6 +2009,18 @@
         "agent:copilot"
       ],
       "body": "Track spend from usage events; enforce soft/hard budget policies.\n\n### Tasks\n- [ ] Pricing table per model (config-driven, updatable)\n- [ ] Soft warn → escalate; hard cap → pause\n- [ ] Distinguish API-key spend vs subscription usage\n- [ ] Default API-key budget: $200/month (owner decision, 2026-11-09), config key `api_key_per_month_usd` (ARCHITECTURE §4)\n- [ ] Borrow (ADR-001): Soft `ask_thresholds_usd` (each becomes an Escalation) plus a hard cap, after Omnigent's cost policy (`omnigent/policies/builtins/cost.py`)\n\n### Acceptance criteria\n- Budget caps enforced in tests\n- The $200/month API-key default is enforced in tests\n\n_See docs/ARCHITECTURE.md and docs/RESEARCH.md for context._"
+    },
+    {
+      "title": "Cost ledger: price Bedrock and Vertex model ids as the PTY context gauge reads them",
+      "milestone": "M3 · Context handoff & cost tiering",
+      "labels": [
+        "type:feature",
+        "area:core",
+        "area:cost",
+        "priority:p2",
+        "agent:claude"
+      ],
+      "body": "Follow-up from #414. `contextWindow` in `packages/adapters/pty/src/transcript.ts` strips a Claude model id's provider forms before its lookup: a `<prefix>.anthropic.` or `anthropic.` prefix (`us.anthropic.claude-opus-4-8`, `global.anthropic.…`), a Vertex `@20251001` suffix and a Bedrock `-v1:0` version (`transcript.test.ts`). `priceFor` in `packages/core/src/cost/pricing.ts` strips only a context suffix such as `[1m]` and a date. So a `pty:claude` Worker on Bedrock or Vertex, whose transcript names such an id, is gauged but its tokens are counted unpriced. Whether Bedrock and Vertex bill Claude at the first-party rates, and whether a regional endpoint costs more than a global one, is UNVERIFIED, so the ids should not simply be mapped to the first-party rows.\n\n### Tasks\n- [ ] Read Amazon Bedrock's and Google Vertex AI's Claude pricing (global and regional endpoints) from their pricing pages, and record it in the matrix's price table with sources and the date\n- [ ] Normalise provider ids in `priceFor` as `contextWindow` does, pricing each at the rates found (the first-party rows where they match, rows of their own where they differ, unpriced where unknown), with tests\n- [ ] Share the id normalisation between the two (in `@tacet/core`), so they cannot drift apart again\n\n### Acceptance criteria\n- `priceFor` prices `us.anthropic.claude-opus-4-8`, `anthropic.claude-sonnet-4-5-20250929-v1:0` and `claude-haiku-4-5@20251001` at the rates the matrix records for them, or leaves them unpriced with the reason recorded (tests)\n- `contextWindow` and `priceFor` read the same provider id as the same model (test)\n\n_See docs/adapters/capability-matrix.md (\"Model API prices (#35)\") and packages/core/src/cost/pricing.ts._"
     },
     {
       "title": "Dated and \"billed as\" prices in the cost ledger's price table",
@@ -2171,6 +2195,18 @@
         "agent:claude"
       ],
       "body": "Follow-up from #35. It also carries over #110's \"budget headroom as a policy input\", recorded on #35.\n\nTwo places still read spend without the ledger:\n- **Escalation gate.** The \"under a tenth of budget left\" check (`packages/mini/src/gate/escalation-gate.ts`) uses `tasksProjection`'s reported cost and `task.budget.usd` only. It ignores table-priced estimates, `budget.per_task_usd` and caps the user raised (`budget.raised`).\n- **Session profile.** `chooseProfile` (`packages/mini/src/daemon/profile.ts`) takes no budget headroom at all (\"Budget headroom is not an input yet: the cost ledger is #35\").\n\n### Tasks\n- [ ] Give the gate the ledger's spend and the effective cap: a raise wins, then `task.budget.usd`, then `per_task_usd`.\n- [ ] Pass the task's and the day's remaining budget into `ProfileInput`. Lower the effort, or keep the default window, as headroom shrinks, and record the reason in `worker.profile` `reasons`.\n- [ ] Join `worker.profile` with the ledger to show cost by profile.\n\n### Acceptance criteria\n- The gate and the hard caps agree on spend and cap (test).\n- A profile chosen with little headroom says so in its reasons (test).\n"
+    },
+    {
+      "title": "claude-acp: declare the USD cost claude-agent-acp already reports, and count each turn's cost once",
+      "milestone": "M3 · Context handoff & cost tiering",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:cost",
+        "priority:p1",
+        "agent:claude"
+      ],
+      "body": "Follow-up from #414. `acp:claude-acp` declares `usage.cost: 'none'` (`CLAUDE_ACP_AGENT` in `packages/adapters/acp/src/agents.ts`), but claude-agent-acp sends a USD `cost` on the `usage_update` at each turn's result (the Agent SDK's `total_cost_usd`, a session total). That holds for the pinned 0.101.0, not only for the latest 0.120.1: read 2026-12-31 in `dist/acp-agent.js` of 0.101.0 and `dist/v1/acp-agent.js` of 0.120.1, and seen on 2026-12-31 running the pinned 0.101.0 against the mock Messages API (the `vendor-acp.conformance.test.ts` setup): each of two turns gave one `usage` event with `costUsd` (0.0006, then 0.000615, deltas of the session total), which `updateToEvents` (`turn-v1.ts`) already passes on. The capability matrix says 0.101.0 sends no cost (\"Claude ACP adapter\" row, and the note above the price table); that is wrong.\n\nInferred from the code, not run: the Mini-conductor treats a claude-acp tier whose model has no price as one whose cost cannot be known (`#unpricedTier`, decision (c) on #35), though the cost is reported. And the cost comes before the turn's token counts (`turnUsage`, from the prompt response), so the ledger counts those tokens again, as an estimate (or as unpriced with no model), provisional until the next reported cost takes them back; a session's last turn stays counted twice. The conformance `usage` probe catches a declared cost that never comes, not a cost sent while `none` is declared.\n\n### Tasks\n- [ ] Declare the cost claude-acp reports (`reported`), after checking what that promises to the Mini-conductor and the ledger (every turn, or only turns that reach a result)\n- [ ] Count a turn's cost once: its token counts arrive after the cost that covers them (for example, carry the cost on the turn's token event, or mark the tokens as covered), with a ledger or adapter test in claude-acp's event order\n- [ ] Make the conformance `usage` probe report drift when an adapter that declares `cost: 'none'` sends `costUsd`\n- [ ] Correct the matrix where it says 0.101.0 sends no cost\n\n### Acceptance criteria\n- `vendor-acp.conformance.test.ts` shows claude-acp's declared cost matching what the pinned claude-agent-acp sends\n- A test in claude-acp's event order (the cost, then the turn's tokens) counts each turn's cost once, the session's last turn included\n- The `usage` probe fails an adapter that declares `cost: 'none'` and sends `costUsd`\n\n_See docs/adapters/capability-matrix.md (\"Claude ACP adapter\", \"Model API prices (#35)\") and packages/core/src/cost/ledger.ts._"
     },
     {
       "title": "Epic: Visual and terminal modes",
