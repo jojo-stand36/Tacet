@@ -56,7 +56,10 @@ export type DayPrice = Omit<ModelPrice, 'later' | 'until'>;
 /** Model id → price. */
 export type PricingTable = Readonly<Record<string, ModelPrice>>;
 
-/** When {@link BUILTIN_PRICES} was last checked against the vendors' own pricing pages. */
+/**
+ * When {@link BUILTIN_PRICES} was last checked against a vendor's own pricing page: Anthropic's,
+ * on this day (#414). The OpenAI and Google rows were last read on 2026-11-16 (below).
+ */
 export const BUILTIN_PRICES_CHECKED = '2026-12-31';
 
 /**

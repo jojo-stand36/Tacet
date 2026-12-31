@@ -150,7 +150,9 @@ describe.skipIf(!gate.ok)(
 
     // Claude Code 2.1.354 and later default to these models (#414): a transcript that names one
     // gets its context gauge, so the usage probe passes. The mock echoes the requested id, which
-    // the pinned binary passes on from `--model` and writes to the transcript.
+    // the pinned binary passes on from `--model` and writes to the transcript. This covers the
+    // adapter's lookup only: the pinned 2.1.319 does not know these ids and itself runs them at
+    // 200K, so the 1M it reports is the window of the Claude Code that defaults to them.
     it.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
       'passes the P0 probes for a transcript that names %s (#414)',
       { timeout: 300_000 },

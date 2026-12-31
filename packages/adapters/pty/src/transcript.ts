@@ -371,7 +371,9 @@ const K200 = 200_000;
  * Context windows by model id, from the capability matrix ("Model context windows (#255)",
  * verified 2026-11-11; Opus 5.6 and Sonnet 5.6 from the models overview on 2026-12-31, #414).
  * Opus 4.6 and Sonnet 4.6 get 1M in Claude Code only with the `[1m]` suffix at launch, so their
- * entry depends on it.
+ * entry depends on it. Each entry assumes a Claude Code that knows the id: one that does not
+ * treats it as 200K (the matrix), so the 5.6 entries hold from Claude Code 2.1.354 on, the first
+ * the model-config page names for them; an older binary launched with one runs it at 200K.
  */
 const WINDOWS: ReadonlyArray<readonly [string, number | 'suffix']> = [
   ['claude-fable-5-2', M],
