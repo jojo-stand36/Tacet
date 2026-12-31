@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -45,6 +46,7 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     expect(dirs).not.toContain('/');
     // A temp dir under HOME: HOME and what is above it are the developer's own.
     expect(sharedTempDirs(tmp, join(root, 'a'))).toEqual([tmp]);
+    expect(sharedTempDirs(tmp, tmp)).toEqual([]);
     // By real path.
     symlinkSync(tmp, join(root, 'link'));
     expect(sharedTempDirs(join(root, 'link'), join(root, 'a'))).toEqual([tmp]);
@@ -81,8 +83,11 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     expect(readdirSync(join(empty, '.claude'))).toEqual(['skills']);
     expect(readdirSync(some)).toEqual(['.claude']);
     expect(readdirSync(join(some, '.claude'))).toEqual(['settings.json']);
-    // The last run out removes the holders dir too.
-    expect(existsSync(holders)).toBe(false);
+    // The mounted one stays named for the next run's end; the one written is not ours any more.
+    expect(readdirSync(holders)).toEqual([`${process.pid}.json`]);
+    expect(readFileSync(join(holders, `${process.pid}.json`), 'utf8')).toContain(
+      JSON.stringify([join(empty, '.mcp.json')]),
+    );
   });
 
   it('leaves the entries to the last run out, and removes a dead run’s', () => {
@@ -90,8 +95,10 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     mkdirSync(dir);
     const live = new Set([1, 2, 3]);
     const alive = (pid: number) => live.has(pid);
-    const a = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 1, alive });
-    const b = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 2, alive });
+    const run = (pid: number, start = 's') =>
+      holdAncestorEntries([dir], { platform: 'linux', holders, pid, start, alive });
+    const a = run(1);
+    const b = run(2);
     expect(a.created).toHaveLength(HELD_ANCESTOR_ENTRIES.length);
     // B found them there and made none.
     expect(b.created).toEqual([]);
@@ -99,15 +106,48 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     expect(a.release(none)).toEqual([]);
     expect(readdirSync(dir).sort()).toEqual(['.claude', '.mcp.json']);
     // C starts, then dies without ending; B's end removes what A made.
-    holdAncestorEntries([dir], { platform: 'linux', holders, pid: 3, alive });
+    run(3);
     live.delete(3);
     expect(b.release(none).sort()).toEqual([...a.created].sort());
     expect(readdirSync(dir)).toEqual([]);
     expect(existsSync(holders)).toBe(false);
-    // A run that died holding: a later run's end removes what it made.
-    const dead = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 4, alive });
-    const later = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 2, alive });
-    expect(later.release(none).sort()).toEqual([...dead.created].sort());
+    // A run that died holding: a later run's end removes what it made, also when the later run
+    // got the dead one's pid (its record carries the dead run's entries on).
+    const dead = run(4, 'old');
+    const reused = run(4, 'new');
+    expect(reused.created).toEqual([]);
+    expect(reused.release(none).sort()).toEqual([...dead.created].sort());
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('names what it could not remove for the next run’s end', () => {
+    const dir = join(root, 'shared');
+    mkdirSync(dir);
+    const a = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 1, start: 's' });
+    const mcp = join(dir, '.mcp.json');
+    expect(a.release((p) => p === mcp)).not.toContain(mcp);
+    expect(readdirSync(dir)).toEqual(['.mcp.json']);
+    expect(readdirSync(holders)).toEqual(['1.json']);
+    // The next run finds it there, makes it not, and still removes it at its end.
+    const b = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 2, start: 's' });
+    expect(b.created.filter((p) => p === mcp)).toEqual([]);
+    expect(b.release(none)).toContain(mcp);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(existsSync(holders)).toBe(false);
+  });
+
+  it('takes a record whose pid now runs a process started at another time for a dead run’s', () => {
+    const dir = join(root, 'shared');
+    mkdirSync(dir);
+    // This very process, with a start time it never had: by the default check, not that run.
+    const gone = holdAncestorEntries([dir], {
+      platform: 'linux',
+      holders,
+      pid: process.pid,
+      start: 'never',
+    });
+    const later = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 1, start: 's' });
+    expect(later.release(none).sort()).toEqual([...gone.created].sort());
     expect(readdirSync(dir)).toEqual([]);
   });
 
