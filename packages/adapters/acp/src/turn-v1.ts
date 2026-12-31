@@ -32,6 +32,13 @@ export interface TurnState {
    * response) is the session's model's, which the ledger falls back to.
    */
   model?: string;
+  /**
+   * A cost was reported in this turn (#420). claude-agent-acp reports the session's cost on the
+   * `usage_update` at the turn's result, before the prompt response that carries the turn's token
+   * counts (seen live on 0.101.0): those counts are then marked as covered (`costUsd: 0`), so the
+   * ledger does not price them again on top of the cost.
+   */
+  costInTurn?: boolean;
 }
 
 export function newTurnState(): TurnState {
@@ -41,6 +48,7 @@ export function newTurnState(): TurnState {
 /** A new prompt turn begins: what the last turn named is not this one's. */
 export function startTurn(st: TurnState): void {
   delete st.model;
+  delete st.costInTurn;
 }
 
 /** The Tacet events for one `session/update`. Updates Tacet has no event for map to nothing. */
@@ -71,6 +79,7 @@ export function updateToEvents(u: SessionUpdate, st: TurnState): AgentEvent[] {
       if (u.cost && u.cost.currency === 'USD' && u.cost.amount >= st.costUsd) {
         costUsd = u.cost.amount - st.costUsd;
         st.costUsd = u.cost.amount;
+        st.costInTurn = true;
       }
       st.context = { used: Math.max(0, Math.round(u.used)), size: Math.max(0, Math.round(u.size)) };
       return [
@@ -142,6 +151,10 @@ export function turnUsage(r: PromptResponse, st: TurnState): AgentEvent | undefi
     ...(st.context ? { contextUsed: st.context.used, contextMax: st.context.size } : {}),
     // The model the agent last named (#418): the response's own counts name none.
     ...(st.model ? { model: st.model } : {}),
+    // Covered by the cost already reported in this turn (#420): a cost is a session total, so it
+    // covers every call up to it, and the ledger is told not to price these tokens again. A turn
+    // that reported none leaves them to be priced, until a later cost takes the estimate back.
+    ...(st.costInTurn ? { costUsd: 0 } : {}),
     source: 'reported',
   };
 }

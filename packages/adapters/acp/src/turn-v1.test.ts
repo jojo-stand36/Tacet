@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PermissionOption, SessionUpdate, StopReason } from '@agentclientprotocol/sdk';
+import {
+  type AgentEvent,
+  BUILTIN_PRICES,
+  costLedgerProjection,
+  type EventEnvelope,
+  project,
+} from '@tacet/core';
 import { describe, expect, it } from 'vitest';
 import {
   approvalChoices,
@@ -228,6 +235,98 @@ describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
         model: 'claude-opus-5-5',
       });
     }
+  });
+
+  it('marks the token counts that follow a turn’s reported cost as covered (#420)', () => {
+    const all = turns();
+    for (const events of all) {
+      const usage = events.filter((e) => e.t === 'usage');
+      // The cost comes first, at the turn's result; the response's counts after it, covered.
+      const cost = usage.findIndex((u) => u.t === 'usage' && (u.costUsd ?? 0) > 0);
+      const tokens = usage.findIndex((u) => u.t === 'usage' && u.inputTokens > 0);
+      expect(cost).toBeGreaterThanOrEqual(0);
+      expect(tokens).toBeGreaterThan(cost);
+      expect(usage[tokens]).toMatchObject({ inputTokens: 100, outputTokens: 10, costUsd: 0 });
+    }
+    // The deltas of the session total, 0.0006 then 0.001215.
+    const costs = all.map((events) =>
+      events.reduce((sum, e) => sum + (e.t === 'usage' ? (e.costUsd ?? 0) : 0), 0),
+    );
+    expect(costs[0]).toBeCloseTo(0.0006, 9);
+    expect(costs[1]).toBeCloseTo(0.000615, 9);
+  });
+
+  /** The ledger over the recorded turns, as one Worker session on task T. */
+  function ledgerOf(events: AgentEvent[], model?: string) {
+    let seq = 0;
+    const env = (type: string, data: unknown): EventEnvelope => ({
+      v: 1,
+      id: `01J${String(++seq).padStart(23, '0')}`,
+      ts: '2026-12-31T06:30:00.000Z',
+      source: { kind: 'adapter', id: 'acp:claude-acp' },
+      type,
+      data,
+      taskId: 'T/1',
+      sessionId: 'W1',
+    });
+    return project(costLedgerProjection(BUILTIN_PRICES), [
+      env('worker.started', { sessionId: 'W1', ...(model ? { model } : {}) }),
+      ...events.filter((e) => e.t === 'usage').map((e) => env('agent.usage', e)),
+    ]);
+  }
+
+  it('counts each turn’s cost once in the ledger, the last turn included (#420)', () => {
+    const events = turns().flat();
+    // With no model (Claude Code's default) and with a priced one: the same reported total.
+    for (const model of [undefined, 'claude-opus-5-5']) {
+      const l = ledgerOf(events, model);
+      expect(l.tasks.T, String(model)).toEqual({
+        usd: 0.001215,
+        estimatedUsd: 0,
+        unpricedTokens: 0,
+        unpricedModels: [],
+      });
+      expect(l.provisional).toEqual({});
+    }
+    // Control: without the covered mark, the last turn's tokens stay priced on top of the cost.
+    const unmarked = events.map((e) => {
+      if (e.t !== 'usage' || e.inputTokens === 0) return e;
+      const { costUsd: _covered, ...rest } = e;
+      return rest;
+    });
+    const l = ledgerOf(unmarked);
+    expect(l.tasks.T?.usd).toBeGreaterThan(0.001215);
+    expect(l.tasks.T?.estimatedUsd).toBeGreaterThan(0);
+  });
+
+  it('leaves a turn that reported no cost to be priced, until a later cost (#420)', () => {
+    const st = newTurnState();
+    const r = {
+      stopReason: 'end_turn',
+      usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+    } as unknown as Parameters<typeof turnUsage>[0];
+    const cost = (amount: number) =>
+      updateToEvents(
+        {
+          sessionUpdate: 'usage_update',
+          used: 1,
+          size: 10,
+          cost: { amount, currency: 'USD' },
+        } as SessionUpdate,
+        st,
+      )[0];
+    startTurn(st);
+    expect(turnUsage(r, st)).not.toHaveProperty('costUsd');
+    startTurn(st);
+    expect(cost(0.5)).toMatchObject({ costUsd: 0.5 });
+    expect(turnUsage(r, st)).toMatchObject({ costUsd: 0 });
+    // The mark is the turn's: the next turn's counts, with no cost of their own, are not covered.
+    startTurn(st);
+    expect(turnUsage(r, st)).not.toHaveProperty('costUsd');
+    // A total that did not grow is still a report that covers the turn.
+    startTurn(st);
+    expect(cost(0.5)).toMatchObject({ costUsd: 0 });
+    expect(turnUsage(r, st)).toMatchObject({ costUsd: 0 });
   });
 
   it('keeps the model for the turn, and ignores one that is not a string', () => {

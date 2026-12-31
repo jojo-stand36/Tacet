@@ -129,6 +129,23 @@ describe('drift detection (declared vs observed)', () => {
     },
   );
 
+  it('reports drift when the adapter declares no cost but sends one (#420)', async () => {
+    // The mock sends a cost; this one declares none, as `acp:claude-acp` did.
+    class Silent extends MockAdapter {
+      override capabilities() {
+        const c = super.capabilities();
+        return { ...c, usage: { ...c.usage, cost: 'none' as const } };
+      }
+    }
+    const results = await runConformance(new Silent(), scenario);
+    expect(verdict(results, 'usage'), formatResults(results)).toBe('drift');
+    expect(results.find((r) => r.id === 'usage')?.detail).toBe(
+      'declares cost=none but sent costUsd',
+    );
+    expect(() => assertConformance(results)).toThrow(/usage: drift/);
+    // Declaring none and sending none passes (the fewer-capabilities mock above).
+  });
+
   it.each([
     ['effort', 'effort'],
     ['contextWindow', 'context-sizes'],

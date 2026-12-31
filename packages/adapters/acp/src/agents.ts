@@ -218,7 +218,12 @@ export const CLAUDE_ACP_AGENT: AcpAgentSpec = {
     fork: 'native',
     // It connects the servers passed in `session/new` (Tacet's MCP tools, tested in #181).
     mcp: true,
-    usage: { live: true, context: true, cost: 'none' },
+    // A USD `cost` on the `usage_update` at each turn's result: the Agent SDK's
+    // `total_cost_usd`, a session total (0.101.0 `dist/acp-agent.js`, 0.120.1
+    // `dist/v1/acp-agent.js`; seen live on 0.101.0, #420). `estimated`, as for claude-sdk, which
+    // reports the same figure: Claude Code computes it from its own prices, it is not billing
+    // data. A turn that reaches no result with a model response (an error first) reports none.
+    usage: { live: true, context: true, cost: 'estimated' },
   },
   verifiedVersion: '@agentclientprotocol/claude-agent-acp 0.101.0',
   home: { env: 'CLAUDE_CONFIG_DIR', files: {} },
