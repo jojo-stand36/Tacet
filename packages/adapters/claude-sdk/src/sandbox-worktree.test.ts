@@ -30,6 +30,7 @@ import {
 import { sweepClaudeTmpdirs } from './private-tmp.js';
 import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messages-api.js';
 import { openCheckBlocker } from './testing/open-check-host.js';
+import { HELD_ANCESTOR_ENTRIES, holdAncestorEntries } from './testing/shared-tmp.js';
 
 const onPath = (name: string) =>
   (process.env.PATH ?? '').split(delimiter).some((d) => {
@@ -301,6 +302,73 @@ describe.runIf(sandbox || Boolean(process.env.CI))('Claude sandbox and the Worke
       rmSync(short, { recursive: true, force: true });
     }
   });
+
+  /**
+   * #424: what the sandbox write-denies in an ancestor of the cwd (`.claude/*`, `.mcp.json`) and
+   * finds there already, a session only binds: it neither makes nor deletes it, so a session in
+   * another process can't lose it as it mounts it. Why a test run holds these in the temp dir all
+   * test sessions share (`holdAncestorEntries`). Linux only: the mount points are bubblewrap's.
+   */
+  it.runIf(process.platform === 'linux')(
+    'binds the denied entries an ancestor already has, and never deletes them (#424)',
+    { timeout: 120_000 },
+    async () => {
+      const base = join(realpathSync(root), 'held-424');
+      const shared = join(base, 'shared');
+      const home = join(base, 'home');
+      const cwd = join(shared, 'cwd');
+      mkdirSync(home, { recursive: true });
+      mkdirSync(cwd, { recursive: true });
+      const short = realpathSync(mkdtempSync(join(tmpdir(), 't-')));
+      const held = holdAncestorEntries([shared]);
+      // Each entry's inode and change time: an entry deleted and made again differs.
+      const ids = () =>
+        held.created.map((p) => {
+          const st = lstatSync(p);
+          return `${p} ${st.ino} ${st.ctimeMs}`;
+        });
+      const at = ids();
+      const adapter = new ClaudeSdkAdapter({
+        authRoute: 'api_key',
+        baseEnv: {
+          PATH: process.env.PATH,
+          HOME: home,
+          ANTHROPIC_BASE_URL: api.url,
+          ANTHROPIC_API_KEY: 'sk-ant-sandbox-placeholder-0000000000000',
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+          DISABLE_AUTOUPDATER: '1',
+        },
+        stateDir: join(base, 'state'),
+        mcpConfigDir: join(base, 'run'),
+        sdkOptions: { settingSources: [] },
+        tmpRoot: short,
+      });
+      try {
+        expect(held.created).toHaveLength(HELD_ANCESTOR_ENTRIES.length);
+        const h = await adapter.start({ cwd });
+        try {
+          const tap = new EventTap(adapter.events(h));
+          await adapter.send(h, { text: 'RUN_CMD touch mark' });
+          const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000);
+          if (req.event.t !== 'approval.request') throw new Error('no approval');
+          await adapter.respond(h, req.event.id, { kind: 'allow_once', persist: false });
+          await tap.waitFor((e) => e.t === 'status' && e.state === 'idle', 60_000, req.index + 1);
+          expect(existsSync(join(cwd, 'mark'))).toBe(true);
+          // After the command, the session still open: the same entries.
+          expect(ids()).toEqual(at);
+        } finally {
+          await adapter.close(h);
+        }
+        // Tacet's own cleanup keeps what was there before the session.
+        expect(ids()).toEqual(at);
+        expect(held.release().sort()).toEqual([...held.created].sort());
+        expect(readdirSync(shared)).toEqual(['cwd']);
+      } finally {
+        held.release();
+        rmSync(short, { recursive: true, force: true });
+      }
+    },
+  );
 
   /**
    * #391: Claude Code that dies while a sandboxed command runs leaves bubblewrap's mount points
