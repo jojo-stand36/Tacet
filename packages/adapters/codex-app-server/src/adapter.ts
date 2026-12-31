@@ -207,6 +207,15 @@ interface Session {
 }
 
 const CLIENT_INFO = { name: 'tacet', title: 'Tacet', version: '0.0.0' };
+/**
+ * Who reviews a Worker's approvals: always the client (`user`), so every approval reaches Tacet
+ * and its policy. Sent on `thread/start`, `thread/resume`, `thread/fork` and every `turn/start`
+ * (all four take it in the pinned 0.167.0 schema and at `rust-v0.180.0`). Unset, 0.167.0 uses
+ * `user`, but from 0.180.0 Codex picks `auto_review` (a subagent approves or denies) for a
+ * `workspace-write` session on its built-in `openai` provider, such as the subscription route
+ * (`codex-rs/core/src/config/mod.rs`; #411).
+ */
+const APPROVALS_REVIEWER = 'user';
 const TOOL_ITEMS = new Set([
   'commandExecution',
   'fileChange',
@@ -548,6 +557,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
       const threadParams = {
         cwd: opts.cwd,
         approvalPolicy: this.#opts.approvalPolicy ?? 'on-request',
+        approvalsReviewer: APPROVALS_REVIEWER,
         sandbox: this.#opts.sandbox ?? 'workspace-write',
         ...(model !== undefined ? { model } : {}),
         ...(opts.systemPrompt !== undefined ? { developerInstructions: opts.systemPrompt } : {}),
@@ -591,6 +601,20 @@ export class CodexAppServerAdapter implements AgentAdapter {
       const thread = isObj(result.thread) ? result.thread : {};
       const threadId = str(thread.id);
       if (!threadId) throw new Error('app-server returned no thread id');
+      // Managed requirements can overrule the reviewer asked for, with only a startup warning
+      // (`apply_requirement_constrained_value` in `codex-rs/core/src/config/mod.rs`, 0.167.0 and
+      // 0.180.0); the answer's `approvalsReviewer` (required there) says which one is in force.
+      // Any other would decide the Worker's approvals itself, so the session is refused (#411),
+      // fail closed when the answer names none. The thread Codex made stays in its CODEX_HOME,
+      // unused (a fork's with the source's history), as after any other failed start.
+      const reviewer = result.approvalsReviewer;
+      if (reviewer !== APPROVALS_REVIEWER) {
+        throw new Error(
+          reviewer === undefined
+            ? `app-server did not say who reviews this thread's approvals, so they may not reach Tacet ("${APPROVALS_REVIEWER}")`
+            : `app-server routes this thread's approvals to ${JSON.stringify(reviewer)}, not to Tacet ("${APPROVALS_REVIEWER}"); a Codex requirements file may force it`,
+        );
+      }
       const threadModel = str(result.model) ?? model;
       if (effort !== undefined && model === undefined) {
         // No model call has been made yet, so refusing here is still before launch.
@@ -851,6 +875,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
         .request<Obj>('turn/start', {
           threadId: s.threadId,
           input: [{ type: 'text', text: next.text, text_elements: [] }],
+          // Again per turn ("this turn and subsequent turns"), so no turn runs under another (#411).
+          approvalsReviewer: APPROVALS_REVIEWER,
           ...(next.model !== undefined ? { model: next.model } : {}),
           ...(next.effort !== undefined ? { effort: next.effort } : {}),
         })

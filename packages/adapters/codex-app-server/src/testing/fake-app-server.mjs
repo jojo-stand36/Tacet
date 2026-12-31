@@ -61,7 +61,15 @@ rl.on('line', async (line) => {
     return send({ id: m.id, result: { thread } });
   }
   if (m.method === 'thread/start' || m.method === 'thread/resume' || m.method === 'thread/fork') {
-    send({ id: m.id, result: { thread: { id: 'thread-1' }, model: 'fake-model' } });
+    // As the real app-server, the answer names the reviewer in force; `auto-reviewer` reports
+    // the one Codex picks for eligible sessions from 0.180.0, or that requirements force (#411).
+    // `no-reviewer` leaves it out.
+    const approvalsReviewer =
+      mode === 'auto-reviewer' ? 'auto_review' : mode === 'no-reviewer' ? undefined : 'user';
+    send({
+      id: m.id,
+      result: { thread: { id: 'thread-1' }, model: 'fake-model', approvalsReviewer },
+    });
     if (mode === 'close-stdin') {
       // Stop reading, stay alive for a moment, then exit: writes in between hit EPIPE.
       await sleep(50);
