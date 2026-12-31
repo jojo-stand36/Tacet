@@ -138,20 +138,24 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     expect(existsSync(holders)).toBe(false);
   });
 
-  it('takes a record whose pid now runs a process started at another time for a dead run’s', () => {
-    const dir = join(root, 'shared');
-    mkdirSync(dir);
-    // This very process, with a start time it never had: by the default check, not that run.
-    const gone = holdAncestorEntries([dir], {
-      platform: 'linux',
-      holders,
-      pid: process.pid,
-      start: 'never',
-    });
-    const later = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 1, start: 's' });
-    expect(later.release(none).sort()).toEqual([...gone.created].sort());
-    expect(readdirSync(dir)).toEqual([]);
-  });
+  // Start times come from `/proc`, which only Linux has (elsewhere a pid that runs counts alive).
+  it.runIf(process.platform === 'linux')(
+    'takes a record whose pid now runs a process started at another time for a dead run’s',
+    () => {
+      const dir = join(root, 'shared');
+      mkdirSync(dir);
+      // This very process, with a start time it never had: by the default check, not that run.
+      const gone = holdAncestorEntries([dir], {
+        platform: 'linux',
+        holders,
+        pid: process.pid,
+        start: 'never',
+      });
+      const later = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 1, start: 's' });
+      expect(later.release(none).sort()).toEqual([...gone.created].sort());
+      expect(readdirSync(dir)).toEqual([]);
+    },
+  );
 
   it('counts a record of the first cut (no start time) by its pid alone', () => {
     const dir = join(root, 'shared');
