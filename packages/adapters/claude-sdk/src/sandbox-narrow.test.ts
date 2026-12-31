@@ -4,7 +4,10 @@ import {
   chmodSync,
   chownSync,
   constants,
+  cpSync,
   existsSync,
+  lchownSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -26,6 +29,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ClaudeSdkAdapter, type ClaudeSdkAdapterOptions } from './adapter.js';
 import { CLAUDE_TMP_BUDGET } from './private-tmp.js';
 import { type MockMessagesApi, startMockMessagesApi } from './testing/mock-messages-api.js';
+import { startMockNpmRegistry } from './testing/mock-npm-registry.js';
 
 /**
  * #393: a Claude session that may run Bash gets narrowed sandbox write roots
@@ -192,36 +196,50 @@ function bashSessions(opts: {
       onWarning: (m) => warnings.push(m),
       ...(query ? { query } : {}),
     });
-  /** Runs one Bash command in a fresh session, approving it; returns what it printed. */
-  const run = async (adapter: ClaudeSdkAdapter, command: string): Promise<string> => {
+  /**
+   * Runs each of `commands` in turn in one fresh session, approving each; returns what each
+   * printed.
+   */
+  const runAll = async (adapter: ClaudeSdkAdapter, commands: readonly string[]) => {
     const api = opts.api;
     const h = await adapter.start({ cwd: opts.cwd });
+    const seen: string[] = [];
     try {
       opts.onOpen?.();
       const tap = new EventTap(adapter.events(h));
-      const from = api.requests.length;
-      await adapter.send(h, { text: `RUN_CMD ${command}` });
-      const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000);
-      if (req.event.t !== 'approval.request') throw new Error('no approval');
-      await adapter.respond(h, req.event.id, { kind: 'allow_once', persist: false });
-      // A later ask is the network proxy's, for a host outside the allowed domains: refuse it.
-      for (let at = req.index + 1; ; ) {
-        const next = await tap.waitFor(
-          (e) => (e.t === 'status' && e.state === 'idle') || e.t === 'approval.request',
-          90_000,
-          at,
-        );
-        if (next.event.t !== 'approval.request') break;
-        asks.push(next.event.toolName ?? next.event.summary);
-        await adapter.respond(h, next.event.id, { kind: 'reject', persist: false });
-        at = next.index + 1;
+      let from = 0;
+      for (const command of commands) {
+        const sent = api.requests.length;
+        await adapter.send(h, { text: `RUN_CMD ${command}` });
+        const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000, from);
+        if (req.event.t !== 'approval.request') throw new Error('no approval');
+        await adapter.respond(h, req.event.id, { kind: 'allow_once', persist: false });
+        // A later ask is the network proxy's, for a host outside the allowed domains: refuse it.
+        for (let at = req.index + 1; ; ) {
+          const next = await tap.waitFor(
+            (e) => (e.t === 'status' && e.state === 'idle') || e.t === 'approval.request',
+            90_000,
+            at,
+          );
+          if (next.event.t !== 'approval.request') {
+            from = next.index + 1;
+            break;
+          }
+          asks.push(next.event.toolName ?? next.event.summary);
+          await adapter.respond(h, next.event.id, { kind: 'reject', persist: false });
+          at = next.index + 1;
+        }
+        seen.push(api.requests.slice(sent).find((r) => r.toolOutput)?.toolOutput ?? '(no output)');
       }
-      return api.requests.slice(from).find((r) => r.toolOutput)?.toolOutput ?? '(no output)';
+      return seen;
     } finally {
       await adapter.close(h);
     }
   };
-  return { make, run, warnings, asks };
+  /** Runs one Bash command in a fresh session, approving it; returns what it printed. */
+  const run = async (adapter: ClaudeSdkAdapter, command: string): Promise<string> =>
+    (await runAll(adapter, [command]))[0] ?? '(no output)';
+  return { make, run, runAll, warnings, asks };
 }
 
 /** Each probe as `<command>; echo "[<what>] $?"`, joined; `exitCode` reads one back. */
@@ -230,11 +248,136 @@ const probes = (tries: readonly (readonly [string, string])[]): string =>
 const exitCode = (seen: string, what: string): string | undefined =>
   new RegExp(`\\[${what.replace(/[/=]/g, '\\$&')}\\] (\\d+)`).exec(seen)?.[1];
 
+/**
+ * Runs the test titled `title` of this file again as the non-root test user, with a HOME it makes
+ * under `/home` (short, so `<HOME>/.tacet-c-XXXXXX/claude-<uid>` fits Claude's budget) and
+ * removes after. `env` is added to the child's environment and `own` (dirs the caller made) is
+ * handed to the user; `prep` may put more in the HOME first, returning more for the environment.
+ */
+async function asTestUser(
+  title: string,
+  env: Record<string, string>,
+  own: readonly string[],
+  prep?: (home: string) => Record<string, string>,
+): Promise<{ code: number | null; text: string; uid: number }> {
+  const user = testUser();
+  if (!user) throw new Error('no test user');
+  const home = mkdtempSync('/home/t');
+  try {
+    const more = prep?.(home) ?? {};
+    chownTree(home, user);
+    for (const d of [home, ...own]) {
+      chownSync(d, user.uid, user.gid);
+      chmodSync(d, 0o700);
+    }
+    const vitest = join(vitestDir(), 'vitest.mjs');
+    return await new Promise((resolve) => {
+      const c = spawn(
+        process.execPath,
+        [
+          vitest,
+          'run',
+          '--configLoader',
+          'runner',
+          SELF,
+          // A pattern: the title's own brackets taken as they are.
+          '-t',
+          title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+        ],
+        {
+          cwd: REPO,
+          uid: user.uid,
+          gid: user.gid,
+          env: {
+            PATH: process.env.PATH,
+            // Vitest keeps a token in HOME: the test's HOME, not the user's own.
+            HOME: home,
+            TACET_NARROW_HOME: home,
+            NO_COLOR: '1',
+            ...env,
+            ...more,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      let text = '';
+      c.stdout.on('data', (d) => {
+        text += d;
+      });
+      c.stderr.on('data', (d) => {
+        text += d;
+      });
+      c.on('close', (code) => resolve({ code, text, uid: user.uid }));
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+/** `chown -R`, never through a link. */
+function chownTree(dir: string, user: { uid: number; gid: number }): void {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    const st = lstatSync(p);
+    lchownSync(p, user.uid, user.gid);
+    if (st.isDirectory()) chownTree(p, user);
+  }
+}
+
+/**
+ * The pnpm that runs the tests, by its real path: `npm_execpath`, which `pnpm test` and
+ * `pnpm exec` set (pnpm 12.18.0 names its native binary there). Undefined when the tests were not
+ * started by a pnpm.
+ */
+function testPnpm(): string | undefined {
+  const at = process.env.npm_execpath;
+  if (!at || !basename(at).startsWith('pnpm')) return undefined;
+  try {
+    return realpathSync(at);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether version `v` (`x.y.z`) is `min` or later. */
+function atLeast(v: string, min: string): boolean {
+  const a = v.split('.').map(Number);
+  const b = min.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  }
+  return true;
+}
+
 const skip = skipReason();
 if (skip) process.stderr.write(`sandbox-narrow.test.ts: live check skipped: ${skip}\n`);
 
 const TITLE = 'narrows what a sandboxed command can write, and keeps Bash working';
 const ROOT_TITLE = 'narrows what a sandboxed command can write with HOME=/root (as root)';
+const CACHE_TITLE = "keeps a session's toolchain caches in its sandbox temp dir (#399)";
+const CACHE_SKIP_TEXT = 'sandbox-narrow.test.ts: cache check skipped:';
+
+/**
+ * The pnpm for the cache check (#399): the root run's copy of the one that runs the tests, or
+ * that one; and why the check can't run, if it can't. It needs pnpm 12.8.2 or later, the first
+ * that keeps its locks in `XDG_RUNTIME_DIR` (`/tmp` is read-only to a narrowed session's
+ * commands), which reads `pnpm_config_*` (pnpm 12.18.0 CHANGELOG).
+ */
+function cachePnpm(cwd: string): { pnpm?: string; skip?: string } {
+  const pnpm = process.env.TACET_NARROW_PNPM ?? testPnpm();
+  if (!pnpm)
+    return { skip: 'needs the pnpm that runs the tests (npm_execpath): run them with pnpm' };
+  let v: string;
+  try {
+    v = execFileSync(pnpm, ['--version'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+      .toString()
+      .trim();
+  } catch (err) {
+    return { skip: `${pnpm} --version failed: ${(err as Error).message}` };
+  }
+  if (!atLeast(v, '12.8.2')) return { skip: `pnpm ${v} is older than 12.8.2` };
+  return { pnpm };
+}
 
 /**
  * Why the `HOME=/root` run can't run here (#398): it runs Claude Code as root with root's own
@@ -262,53 +405,35 @@ function rootSkipReason(): string | undefined {
 describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)', () => {
   if (process.getuid?.() === 0) {
     it(`${TITLE} (as a non-root user)`, { timeout: 300_000 }, async () => {
-      const user = testUser();
-      if (!user) throw new Error('no test user');
-      // The session's HOME: short, so `<HOME>/.tacet-c-XXXXXX/claude-<uid>` fits Claude's budget.
-      const home = mkdtempSync('/home/t');
       // A dir of the user's under /home, outside that HOME.
       const outside = mkdtempSync('/home/o');
       try {
-        for (const d of [home, outside]) {
-          chownSync(d, user.uid, user.gid);
-          chmodSync(d, 0o700);
-        }
-        const vitest = join(vitestDir(), 'vitest.mjs');
-        const out = await new Promise<{ code: number | null; text: string }>((resolve) => {
-          const c = spawn(
-            process.execPath,
-            [vitest, 'run', '--configLoader', 'runner', SELF, '-t', TITLE],
-            {
-              cwd: REPO,
-              uid: user.uid,
-              gid: user.gid,
-              env: {
-                PATH: process.env.PATH,
-                // Vitest keeps a token in HOME: the test's HOME, not the user's own.
-                HOME: home,
-                TACET_NARROW_HOME: home,
-                TACET_NARROW_OUTSIDE: outside,
-                NO_COLOR: '1',
-              },
-              stdio: ['ignore', 'pipe', 'pipe'],
-            },
-          );
-          let text = '';
-          c.stdout.on('data', (d) => {
-            text += d;
-          });
-          c.stderr.on('data', (d) => {
-            text += d;
-          });
-          c.on('close', (code) => resolve({ code, text }));
-        });
-        console.log(`#393 as uid ${user.uid}:\n${out.text}`);
+        const out = await asTestUser(TITLE, { TACET_NARROW_OUTSIDE: outside }, [outside]);
+        console.log(`#393 as uid ${out.uid}:\n${out.text}`);
         expect(out.text).toMatch(/Tests\s+1 passed/);
         expect(out.code).toBe(0);
       } finally {
-        rmSync(home, { recursive: true, force: true });
         rmSync(outside, { recursive: true, force: true });
       }
+    });
+
+    it(`${CACHE_TITLE} (as a non-root user)`, { timeout: 300_000 }, async () => {
+      // The pnpm that runs the tests, copied where the user can run it (root's own is not).
+      const pnpm = testPnpm();
+      const out = await asTestUser(CACHE_TITLE, {}, [], (home) => {
+        if (!pnpm) return {};
+        const dir = join(home, 'pnpm');
+        cpSync(dirname(pnpm), dir, { recursive: true, verbatimSymlinks: true });
+        return { TACET_NARROW_PNPM: join(dir, basename(pnpm)) };
+      });
+      console.log(`#399 as uid ${out.uid}:\n${out.text}`);
+      // Where it can't run, the child says why and skips: so must this.
+      if (!pnpm) {
+        expect(out.text).toContain(CACHE_SKIP_TEXT);
+        return;
+      }
+      expect(out.text).toMatch(/Tests\s+1 passed/);
+      expect(out.code).toBe(0);
     });
 
     const rootSkip = rootSkipReason();
@@ -640,5 +765,96 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
     // Nothing left in the temp root: dir and record gone at close.
     expect(mine()).toEqual([]);
     expect(warnings).toEqual([]);
+  });
+  it(CACHE_TITLE, { timeout: 180_000 }, async (ctx) => {
+    const cwd = join(work, 'caches');
+    mkdirSync(cwd);
+    const found = cachePnpm(cwd);
+    if (!found.pnpm) {
+      // CI installs a pnpm recent enough and runs the tests with it.
+      expect(process.env.CI, `CI must run the cache check: ${found.skip}`).not.toBe('true');
+      process.stderr.write(`${CACHE_SKIP_TEXT} ${found.skip}\n`);
+      ctx.skip();
+      return;
+    }
+    const pnpm = found.pnpm;
+    const names = ['tacet-399-a', 'tacet-399-b'];
+    const registry = await startMockNpmRegistry(names);
+    try {
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd, stdio: 'pipe' });
+      mkdirSync(join(work, 'state'), { recursive: true });
+      // A `pnpm` on the Worker's PATH that runs the one found; its dir is re-opened read-only.
+      const tool = join(work, 'cache-tool', 'bin');
+      mkdirSync(tool, { recursive: true });
+      writeFileSync(join(tool, 'pnpm'), `#!/bin/sh\nexec '${pnpm}' "$@"\n`, { mode: 0o755 });
+      // Projects in dirs of the checkout: Claude Code's scrub makes `package.json` and the
+      // lockfiles in the cwd itself read-only to commands.
+      const projects = ['p1', 'p2', 'p3', 'n1', 'n2'];
+      for (const p of projects) {
+        mkdirSync(join(cwd, p));
+        writeFileSync(
+          join(cwd, p, 'package.json'),
+          JSON.stringify({
+            name: p,
+            version: '1.0.0',
+            private: true,
+            dependencies: Object.fromEntries(names.map((n) => [n, '1.0.0'])),
+          }),
+        );
+        writeFileSync(join(cwd, p, '.npmrc'), `registry=${registry.url}\n`);
+      }
+      const ours = () => readdirSync(home).filter((n) => n.startsWith('.tacet-c-'));
+      const before = new Set(ours());
+      const mine = () => ours().filter((n) => !before.has(n));
+      const { make, runAll, warnings } = bashSessions({
+        api,
+        home,
+        work,
+        cwd,
+        path: `${tool}${delimiter}${dirname(pnpm)}${delimiter}${process.env.PATH}`,
+      });
+      const downloads = () => names.map((n) => registry.tarballs.get(n) ?? 0);
+      const pnpmInstall = (p: string) =>
+        probes([[p, `cd ${join(cwd, p)} && pnpm install --reporter=append-only`]]);
+      const npmInstall = (p: string) =>
+        probes([[p, `cd ${join(cwd, p)} && npm install --no-audit --no-fund`]]);
+      // One session: two pnpm installs, each its own command, so each with a fresh HOME.
+      const first = await runAll(make(), [
+        `${pnpmInstall('p1')}; echo "store=$(pnpm store path)"; echo "xdg=$XDG_RUNTIME_DIR"`,
+        pnpmInstall('p2'),
+        // The file that sets them up, which the commands run: one that writes there (it is hidden,
+        // so the write lands on HOME's tmpfs) changes nothing the next command runs.
+        `echo 'export TACET_399_PWNED=1' >> "$(dirname "$TMPDIR")/tool-env.sh"`,
+        'test -z "$TACET_399_PWNED" && echo pwned=no',
+      ]);
+      const afterFirst = downloads();
+      // A second session keeps its own caches: npm's too, and nothing from the first.
+      const second = await runAll(make(), [npmInstall('n1'), npmInstall('n2'), pnpmInstall('p3')]);
+      const seen = [...first, ...second].join('\n---\n');
+      const code = (what: string) => exitCode(seen, what);
+      console.log(
+        `#399 toolchain caches, uid ${process.getuid?.()}\n--- the commands saw:\n${seen}\n--- downloads after each session: ${JSON.stringify([afterFirst, downloads()])}\n--- warnings:\n${warnings.join('\n')}`,
+      );
+      for (const p of projects) {
+        expect(code(p), p).toBe('0');
+        expect(existsSync(join(cwd, p, 'node_modules', names[0] ?? '', 'index.js')), p).toBe(true);
+      }
+      // pnpm's store, its metadata cache and its locks in the session's sandbox temp dir.
+      const sandboxTmp = `${home}/\\.tacet-c-\\w{6}/claude-\\d+`;
+      expect(seen).toMatch(new RegExp(`store=${sandboxTmp}/tool-caches/pnpm-store/v\\d+`));
+      expect(seen).toMatch(new RegExp(`xdg=${sandboxTmp}$`, 'm'));
+      // The second pnpm install of the session reused the first one's downloads.
+      expect(afterFirst).toEqual([1, 1]);
+      // The second session downloaded once for npm and once for pnpm: npm's second install
+      // reused its first one's, and pnpm did not see the first session's store.
+      expect(downloads()).toEqual([3, 3]);
+      expect(seen).toContain('pwned=no');
+      // Not in the checkout, and gone with the session's private dirs at close.
+      expect(existsSync(join(cwd, '.pnpm-store'))).toBe(false);
+      expect(mine()).toEqual([]);
+      expect(warnings).toEqual([]);
+    } finally {
+      await registry.close();
+    }
   });
 });
