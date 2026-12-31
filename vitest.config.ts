@@ -11,5 +11,7 @@ export default defineConfig({
     exclude: ['**/node_modules/**', '**/dist/**'],
     // The same on a machine with Claude Code's host token file as on one without (#291).
     setupFiles: ['./vitest.setup.ts'],
+    // The sandbox's entries in the temp dir all test sessions share, held for the run (#424).
+    globalSetup: ['./vitest.global-setup.ts'],
   },
 });
