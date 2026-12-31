@@ -566,7 +566,8 @@ export interface SessionSandbox {
  * `/home`). A narrowed session also gets its toolchain caches in the sandbox's temp dir, through
  * a file beside its private dir (`<dir>.env`) that `CLAUDE_ENV_FILE` names and its commands may
  * not write (`toolEnv`, #399); with a caller's own `CLAUDE_ENV_FILE`, no private dir, or the file
- * not written, none, with a warning. If anything throws after a dir is made, the dirs are released first.
+ * not written, none, with a warning. If anything throws after a dir is made, the dirs are
+ * released first.
  */
 export function sessionSandbox(opts: {
   bash: boolean;
