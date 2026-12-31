@@ -6,6 +6,7 @@ import {
   approvalChoices,
   newTurnState,
   permissionOutcome,
+  startTurn,
   stopState,
   turnUsage,
   updateToEvents,
@@ -200,7 +201,8 @@ describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
     const out: ReturnType<typeof updateToEvents>[] = [];
     let cur: ReturnType<typeof updateToEvents> = [];
     for (const l of lines) {
-      if (l.msg.method === 'session/update') {
+      if (l.msg.method === 'session/prompt') startTurn(st);
+      else if (l.msg.method === 'session/update') {
         cur.push(...updateToEvents(l.msg.params?.update as SessionUpdate, st));
       } else if (l.dir === '<<' && l.msg.result) {
         const u = turnUsage(l.msg.result as unknown as Parameters<typeof turnUsage>[0], st);
@@ -228,7 +230,7 @@ describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
     }
   });
 
-  it('keeps the model for the session, and ignores one that is not a string', () => {
+  it('keeps the model for the turn, and ignores one that is not a string', () => {
     const st = newTurnState();
     const update = (meta?: unknown) =>
       updateToEvents(
@@ -256,5 +258,11 @@ describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
     } as unknown as Parameters<typeof turnUsage>[0];
     expect(turnUsage(r, st)).toMatchObject({ model: 'claude-opus-5-5' });
     expect(turnUsage(r, newTurnState())).not.toHaveProperty('model');
+    // The next turn names its own: one that names none falls back to the session's model.
+    startTurn(st);
+    expect(turnUsage(r, st)).not.toHaveProperty('model');
+    expect(update()).not.toHaveProperty('model');
+    // And the rest of the turn state stays.
+    expect(update()).toMatchObject({ contextUsed: 1, contextMax: 10 });
   });
 });

@@ -269,9 +269,15 @@ for (const c of CASES) {
         const ran = turnRequest(api.requests as unknown as Req418[], 'SAY model418')?.model;
         expect(ran).toMatch(/^claude-/);
         const usage = tap.events.filter((e) => e.t === 'usage');
-        expect(usage.length).toBeGreaterThan(0);
-        for (const u of usage) expect(u).toMatchObject({ model: ran });
-        // The turn's token counts, from the prompt response, name it too.
+        // The agent names it once the turn's first model response has come; from then on, each
+        // usage event carries it.
+        const first = usage.findIndex((u) => u.t === 'usage' && u.model !== undefined);
+        expect(first).toBeGreaterThanOrEqual(0);
+        for (const u of usage.slice(first)) expect(u).toMatchObject({ model: ran });
+        // The reported cost, and the turn's token counts from the prompt response, name it too.
+        expect(usage.find((u) => u.t === 'usage' && u.costUsd !== undefined)).toMatchObject({
+          model: ran,
+        });
         expect(usage.find((u) => u.t === 'usage' && u.inputTokens > 0)).toMatchObject({
           model: ran,
         });

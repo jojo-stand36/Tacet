@@ -25,14 +25,22 @@ export interface TurnState {
   /**
    * The model the agent last said its usage belongs to (#418). ACP's `usage_update` has no model
    * field: claude-agent-acp sends it in `_meta["_claude/model"]` (the last main-loop assistant
-   * message's model; 0.101.0 `dist/acp-agent.js`, 0.120.1 `dist/v1/acp-agent.js`). Kept for the
-   * session, so the prompt response's token counts, which name no model, carry it too.
+   * message's model; 0.101.0 `dist/acp-agent.js`, 0.120.1 `dist/v1/acp-agent.js`). Kept until
+   * the next turn starts, so the prompt response's token counts, which name no model, carry it
+   * too. Not longer: the agent names the model afresh in each turn (it clears it when a turn
+   * starts), and a turn that names none (a model switch, then a failure before the first model
+   * response) is the session's model's, which the ledger falls back to.
    */
   model?: string;
 }
 
 export function newTurnState(): TurnState {
   return { finished: new Set(), costUsd: 0 };
+}
+
+/** A new prompt turn begins: what the last turn named is not this one's. */
+export function startTurn(st: TurnState): void {
+  delete st.model;
 }
 
 /** The Tacet events for one `session/update`. Updates Tacet has no event for map to nothing. */
