@@ -415,7 +415,10 @@ describe('tacet standalone (#21)', () => {
     expect(inDistro.err).not.toMatch(/warning: the/);
   });
 
-  it('makes the run non-dumpable, and warns when it cannot and nothing else protects it (#316)', async () => {
+  // Three runs: on a slow macOS runner each takes up to about 2 s, past the 5 s default.
+  it('makes the run non-dumpable, and warns when it cannot and nothing else protects it (#316)', {
+    timeout: 15_000,
+  }, async () => {
     let hardened = 0;
     const unavailable = () => {
       hardened += 1;
