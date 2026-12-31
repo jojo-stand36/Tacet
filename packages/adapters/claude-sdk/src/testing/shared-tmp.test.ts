@@ -1,4 +1,5 @@
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -6,6 +7,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,21 +20,20 @@ const none = () => false;
 
 describe('the shared temp dir entries held for a test run (#424)', () => {
   let root: string;
+  let holders: string;
   beforeEach(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'tacet-424-')));
+    holders = join(root, 'holders');
   });
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
   });
 
   it('holds what the sandbox denies in each ancestor, parents first, but .cc-writes', () => {
-    expect(HELD_ANCESTOR_ENTRIES).toEqual([
-      '.mcp.json',
-      '.claude',
-      ...ANCESTOR_PLACEHOLDERS.filter((p) => p.startsWith('.claude/') && p !== '.claude/.cc-writes')
-        .slice()
-        .reverse(),
-    ]);
+    const children = ANCESTOR_PLACEHOLDERS.filter(
+      (p) => p.startsWith('.claude/') && p !== '.claude/.cc-writes',
+    );
+    expect(HELD_ANCESTOR_ENTRIES).toEqual(['.mcp.json', '.claude', ...children.reverse()]);
   });
 
   it('lists the temp dir and the dirs above it, short of / and of HOME', () => {
@@ -56,12 +57,12 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     mkdirSync(empty);
     mkdirSync(join(some, '.claude'), { recursive: true });
     writeFileSync(join(some, '.claude', 'settings.json'), '{}\n');
-    const held = holdAncestorEntries([empty, some], 'linux');
+    const held = holdAncestorEntries([empty, some], { platform: 'linux', holders });
     for (const dir of [empty, some]) {
       expect(lstatSync(join(dir, '.claude')).isDirectory()).toBe(true);
       for (const p of HELD_ANCESTOR_ENTRIES.filter((p) => p !== '.claude')) {
-        const st = lstatSync(join(dir, p));
         if (dir === some && p === '.claude/settings.json') continue;
+        const st = lstatSync(join(dir, p));
         expect(st.isFile() && st.size === 0, p).toBe(true);
         expect(st.mode & 0o777, p).toBe(0o444);
       }
@@ -70,6 +71,7 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     expect(held.created).not.toContain(join(some, '.claude'));
     expect(held.created).not.toContain(join(some, '.claude', 'settings.json'));
     // One a live process mounts stays, and so does one written meanwhile.
+    unlinkSync(join(empty, '.claude', 'skills'));
     writeFileSync(join(empty, '.claude', 'skills'), 'x');
     const mounted = (p: string) => p === join(empty, '.mcp.json');
     const removed = held.release(mounted);
@@ -79,22 +81,59 @@ describe('the shared temp dir entries held for a test run (#424)', () => {
     expect(readdirSync(join(empty, '.claude'))).toEqual(['skills']);
     expect(readdirSync(some)).toEqual(['.claude']);
     expect(readdirSync(join(some, '.claude'))).toEqual(['settings.json']);
+    // The last run out removes the holders dir too.
+    expect(existsSync(holders)).toBe(false);
   });
 
-  it('makes nothing in a .claude that is a link, a dir that is one, or off Linux', () => {
+  it('leaves the entries to the last run out, and removes a dead run’s', () => {
+    const dir = join(root, 'shared');
+    mkdirSync(dir);
+    const live = new Set([1, 2, 3]);
+    const alive = (pid: number) => live.has(pid);
+    const a = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 1, alive });
+    const b = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 2, alive });
+    expect(a.created).toHaveLength(HELD_ANCESTOR_ENTRIES.length);
+    // B found them there and made none.
+    expect(b.created).toEqual([]);
+    // A ends first: B still holds them.
+    expect(a.release(none)).toEqual([]);
+    expect(readdirSync(dir).sort()).toEqual(['.claude', '.mcp.json']);
+    // C starts, then dies without ending; B's end removes what A made.
+    holdAncestorEntries([dir], { platform: 'linux', holders, pid: 3, alive });
+    live.delete(3);
+    expect(b.release(none).sort()).toEqual([...a.created].sort());
+    expect(readdirSync(dir)).toEqual([]);
+    expect(existsSync(holders)).toBe(false);
+    // A run that died holding: a later run's end removes what it made.
+    const dead = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 4, alive });
+    const later = holdAncestorEntries([dir], { platform: 'linux', holders, pid: 2, alive });
+    expect(later.release(none).sort()).toEqual([...dead.created].sort());
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it('makes nothing in a .claude or a holders dir that is a link, or off Linux', () => {
     const elsewhere = join(root, 'elsewhere');
     const linked = join(root, 'linked');
     mkdirSync(elsewhere);
     mkdirSync(linked);
     symlinkSync(elsewhere, join(linked, '.claude'));
     symlinkSync(elsewhere, join(root, 'dirlink'));
-    const held = holdAncestorEntries([linked, join(root, 'dirlink')], 'linux');
+    const held = holdAncestorEntries([linked, join(root, 'dirlink')], {
+      platform: 'linux',
+      holders,
+    });
     expect(held.created).toEqual([join(linked, '.mcp.json')]);
     expect(readdirSync(elsewhere)).toEqual([]);
     expect(held.release(none)).toEqual([join(linked, '.mcp.json')]);
-    const off = holdAncestorEntries([elsewhere], 'darwin');
+    symlinkSync(elsewhere, holders);
+    const viaLink = holdAncestorEntries([linked], { platform: 'linux', holders });
+    expect(viaLink.created).toEqual([]);
+    expect(readdirSync(linked)).toEqual(['.claude']);
+    rmSync(holders);
+    const off = holdAncestorEntries([linked], { platform: 'darwin', holders });
     expect(off.created).toEqual([]);
-    expect(readdirSync(elsewhere)).toEqual([]);
+    expect(readdirSync(linked)).toEqual(['.claude']);
     expect(off.release(none)).toEqual([]);
+    expect(readdirSync(elsewhere)).toEqual([]);
   });
 });
