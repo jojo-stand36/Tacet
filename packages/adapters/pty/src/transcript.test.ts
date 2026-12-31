@@ -289,6 +289,17 @@ describe('contextWindow', () => {
     expect(contextWindow('claude-fable-5-2[1m]', undefined, {})).toBe(1_000_000);
   });
 
+  it('gives 1M to Opus 5.6 and Sonnet 5.6, and 200K with 1M turned off (#414)', () => {
+    const off = { CLAUDE_CODE_DISABLE_1M_CONTEXT: '1' };
+    for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+      expect(contextWindow(model, undefined, {}), model).toBe(1_000_000);
+      expect(contextWindow(model, undefined, off), model).toBe(200_000);
+      // Native 1M: no `[1m]` needed at launch. Bedrock's id carries a `global.` prefix.
+      expect(contextWindow(model, model, {}), model).toBe(1_000_000);
+      expect(contextWindow(`global.anthropic.${model}`, undefined, {}), model).toBe(1_000_000);
+    }
+  });
+
   it('gives 1M to Opus and Sonnet 4.6 only with [1m] at launch', () => {
     expect(contextWindow('claude-opus-4-6', undefined, {})).toBe(200_000);
     expect(contextWindow('claude-opus-4-6', 'claude-opus-4-6', {})).toBe(200_000);
