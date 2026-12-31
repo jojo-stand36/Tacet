@@ -131,19 +131,40 @@ describe.skipIf(!gate.ok)(
       return { end: end.event, events: tap.events.slice(from, end.index + 1) };
     }
 
+    /** The P0 scenario, with the session's model when one is given. */
+    const p0 = (model?: string) => ({
+      session: { cwd: worktree, ...(model ? { model } : {}) },
+      replyPrompt: 'SAY hello',
+      approvalPrompt: 'RUN_TOOL',
+      slowPrompt: 'SLOW',
+      // The adapter shows no text mid-turn: the mock's log says when the slow turn began.
+      slowTurnStarted: () => api.requests.some((r) => r.text.endsWith('SLOW')),
+      timeoutMs: 60_000,
+    });
+
     it('passes the P0 probes', { timeout: 300_000 }, async () => {
-      const results = await runConformance(adapter, {
-        session: { cwd: worktree },
-        replyPrompt: 'SAY hello',
-        approvalPrompt: 'RUN_TOOL',
-        slowPrompt: 'SLOW',
-        // The adapter shows no text mid-turn: the mock's log says when the slow turn began.
-        slowTurnStarted: () => api.requests.some((r) => r.text.endsWith('SLOW')),
-        timeoutMs: 60_000,
-      });
+      const results = await runConformance(adapter, p0());
       console.log(formatResults(results));
       assertConformance(results);
     });
+
+    // Claude Code 2.1.354 and later default to these models (#414): a transcript that names one
+    // gets its context gauge, so the usage probe passes. The mock echoes the requested id, which
+    // the pinned binary passes on from `--model` and writes to the transcript. This covers the
+    // adapter's lookup only: the pinned 2.1.319 does not know these ids and itself runs them at
+    // 200K, so the 1M it reports is the window of the Claude Code that defaults to them.
+    it.each(['claude-opus-5-6', 'claude-sonnet-5-6'])(
+      'passes the P0 probes for a transcript that names %s (#414)',
+      { timeout: 300_000 },
+      async (model) => {
+        const before = api.requests.length;
+        const results = await runConformance(adapter, p0(model));
+        console.log(formatResults(results));
+        assertConformance(results);
+        expect(results.find((r) => r.id === 'usage')?.verdict).toBe('pass');
+        expect(api.requests.slice(before).some((r) => r.model === model)).toBe(true);
+      },
+    );
 
     it('clones no plugin marketplace into a Worker’s config dir (#288)', {
       timeout: 120_000,

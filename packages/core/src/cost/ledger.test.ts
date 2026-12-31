@@ -19,6 +19,28 @@ describe('priceFor (#35)', () => {
     expect(priceFor('claude-haiku-4-5-20251001', BUILTIN_PRICES)?.inputPerMTok).toBe(1);
   });
 
+  it('prices Opus 5.6 and Sonnet 5.6, the defaults of Claude Code 2.1.354 and later (#414)', () => {
+    // The pricing page, read 2026-12-31: input, output, cache hits (0.05x), 5m and 1h writes.
+    expect(priceFor('claude-opus-5-6', BUILTIN_PRICES)).toEqual({
+      inputPerMTok: 4,
+      outputPerMTok: 20,
+      cacheReadPerMTok: 0.2,
+      cacheWritePerMTok: 5,
+      cacheWrite1hPerMTok: 8,
+    });
+    expect(priceFor('claude-sonnet-5-6', BUILTIN_PRICES)).toEqual({
+      inputPerMTok: 2,
+      outputPerMTok: 10,
+      cacheReadPerMTok: 0.1,
+      cacheWritePerMTok: 2.5,
+      cacheWrite1hPerMTok: 4,
+    });
+    // 1M at standard rates: no long-context tier, and `[1m]` prices the same.
+    expect(priceFor('claude-opus-5-6[1m]', BUILTIN_PRICES)).toEqual(
+      priceFor('claude-opus-5-6', BUILTIN_PRICES),
+    );
+  });
+
   it('has no price for a model it does not name, rather than a neighbour', () => {
     for (const m of [
       undefined,

@@ -56,27 +56,35 @@ export type DayPrice = Omit<ModelPrice, 'later' | 'until'>;
 /** Model id → price. */
 export type PricingTable = Readonly<Record<string, ModelPrice>>;
 
-/** When {@link BUILTIN_PRICES} was last checked against the vendors' own pricing pages. */
-export const BUILTIN_PRICES_CHECKED = '2026-11-16';
+/**
+ * When {@link BUILTIN_PRICES} was last checked against a vendor's own pricing page: Anthropic's,
+ * on this day (#414). The OpenAI and Google rows were last read on 2026-11-16 (below).
+ */
+export const BUILTIN_PRICES_CHECKED = '2026-12-31';
 
 /**
  * API list prices (capability matrix, "Model API prices (#35)"): Anthropic's, read from
  * https://platform.claude.com/docs/en/about-claude/pricing, OpenAI's, read from
  * https://developers.openai.com/api/docs/pricing.md, and Google's (the Gemini models Gemini CLI
  * 0.67.0 names that the page lists, #357), read from https://aistudio.google.com/docs/pricing.md,
- * all on 2026-11-16. A model not here has no known cost and is never guessed.
+ * all on 2026-11-16; Anthropic's re-read on 2026-12-31, adding Opus 5.6 and Sonnet 5.6 (#414).
+ * A model not here has no known cost and is never guessed.
  */
 export const BUILTIN_PRICES: PricingTable = {
   // Anthropic: input, output, cache read, cache write (5 minutes), cache write (1 hour, #371).
   'claude-fable-5-2': claude(8, 40, 0.2, 10, 16),
   'claude-fable-5-1': claude(10, 50, 0.25, 12.5, 20),
   'claude-fable-5': claude(10, 50, 1, 12.5, 20),
+  // Opus 5.6 and Sonnet 5.6 (#414): the defaults of Claude Code 2.1.354 and later. Cache reads at
+  // 0.05x input, as for 5.5; 1M at standard rates (no long-context tier).
+  'claude-opus-5-6': claude(4, 20, 0.2, 5, 8),
   'claude-opus-5-5': claude(4, 20, 0.2, 5, 8),
   'claude-opus-5': claude(5, 25, 0.5, 6.25, 10),
   'claude-opus-4-8': claude(5, 25, 0.5, 6.25, 10),
   'claude-opus-4-7': claude(5, 25, 0.5, 6.25, 10),
   'claude-opus-4-6': claude(5, 25, 0.5, 6.25, 10),
   'claude-opus-4-5-20251101': claude(5, 25, 0.5, 6.25, 10),
+  'claude-sonnet-5-6': claude(2, 10, 0.1, 2.5, 4),
   'claude-sonnet-5-5': claude(2, 10, 0.1, 2.5, 4),
   'claude-sonnet-5': claude(2, 10, 0.2, 2.5, 4),
   'claude-sonnet-4-6': claude(3, 15, 0.3, 3.75, 6),
