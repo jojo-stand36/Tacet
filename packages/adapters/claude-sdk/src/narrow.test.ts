@@ -26,18 +26,28 @@ import {
   narrowedSandbox,
   SCRUB_WRITE_ROOTS,
   sessionSandbox,
-  TOOL_ENV_FILE,
   toolchainReads,
   toolEnv,
 } from './narrow.js';
-import { CLAUDE_TMP_BUDGET, releaseClaudeTmpdir } from './private-tmp.js';
+import { CLAUDE_TMP_BUDGET, CLAUDE_TMP_ENV, releaseClaudeTmpdir } from './private-tmp.js';
 
 const linux = process.platform === 'linux';
 
 /** Dirs that `readdirSync` refuses to list, as for a user without read permission (#398). */
 const unreadable = vi.hoisted(() => new Set<string>());
+/** Paths with this suffix that `writeFileSync` refuses, as on a full disk (#399). */
+const unwritable = vi.hoisted(() => ({ suffix: undefined as string | undefined }));
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
+  const writeFileSync = ((p: Parameters<typeof fs.writeFileSync>[0], ...rest: unknown[]) => {
+    if (unwritable.suffix !== undefined && String(p).endsWith(unwritable.suffix)) {
+      throw Object.assign(new Error(`ENOSPC: no space left on device, open '${p}'`), {
+        code: 'ENOSPC',
+      });
+    }
+    // biome-ignore lint/suspicious/noExplicitAny: passes writeFileSync's overloads through as is.
+    return (fs.writeFileSync as any)(p, ...rest);
+  }) as typeof fs.writeFileSync;
   const readdirSync = ((p: Parameters<typeof fs.readdirSync>[0], ...rest: unknown[]) => {
     if (unreadable.has(String(p))) {
       throw Object.assign(new Error(`EACCES: permission denied, scandir '${p}'`), {
@@ -47,7 +57,7 @@ vi.mock('node:fs', async (importOriginal) => {
     // biome-ignore lint/suspicious/noExplicitAny: passes readdirSync's overloads through as is.
     return (fs.readdirSync as any)(p, ...rest);
   }) as typeof fs.readdirSync;
-  return { ...fs, readdirSync, default: { ...fs, readdirSync } };
+  return { ...fs, readdirSync, writeFileSync, default: { ...fs, readdirSync, writeFileSync } };
 });
 
 let root: string;
@@ -63,6 +73,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   unreadable.clear();
+  unwritable.suffix = undefined;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -577,18 +588,26 @@ describe('toolEnv', () => {
       pnpm_config_store_dir: '/h/.tacet-c-abcdef/claude-1000/tool-caches/pnpm-store',
       pnpm_config_cache_dir: '/h/.tacet-c-abcdef/claude-1000/tool-caches/pnpm-cache',
       PIP_CACHE_DIR: '/h/.tacet-c-abcdef/claude-1000/tool-caches/pip',
+      pnpm_config_virtual_store_type: 'project',
     });
   });
 
   it('exports each value single-quoted, quotes in it included', () => {
-    const script = exportScript({ A: "/h/it's $HOME `x`", B: '/b' });
+    const script = exportScript({ A: "/h/it's $HOME `x`", b_config: '/b' });
     expect(script.split('\n').slice(1)).toEqual([
+      'unset B_CONFIG',
       "export A='/h/it'\\''s $HOME `x`'",
-      "export B='/b'",
+      "export b_config='/b'",
       '',
     ]);
-    const out = execFileSync('sh', ['-c', `${script}printf '%s|%s' "$A" "$B"`]).toString();
-    expect(out).toBe("/h/it's $HOME `x`|/b");
+    const out = execFileSync(
+      'sh',
+      ['-c', `${script}printf '%s|%s|%s' "$A" "$b_config" "$B_CONFIG"`],
+      {
+        env: { PATH: process.env.PATH, B_CONFIG: '/other' },
+      },
+    ).toString();
+    expect(out).toBe("/h/it's $HOME `x`|/b|");
   });
 });
 
@@ -628,7 +647,7 @@ describe.runIf(linux)('sessionSandbox', () => {
     try {
       expect(s.tmpDir).toMatch(new RegExp(`^${root}/tacet-c-\\w{6}$`));
       expect(s.sandboxTmpDir).toMatch(new RegExp(`^${home}/\\.tacet-c-\\w{6}$`));
-      const file = join(s.sandboxTmpDir ?? '', TOOL_ENV_FILE);
+      const file = `${s.sandboxTmpDir}${CLAUDE_TMP_ENV}`;
       expect(s.env).toEqual({
         TMPDIR: s.tmpDir,
         CLAUDE_CODE_TMPDIR: s.sandboxTmpDir,
@@ -671,7 +690,7 @@ describe.runIf(linux)('sessionSandbox', () => {
       expect(s.warnings[0]).toMatch(/^HOME .* too long/);
       expect(s.settings).toBeDefined();
       // The caches go in the sandbox's temp dir wherever it is: here in the temp root (#399).
-      expect(s.env.CLAUDE_ENV_FILE).toBe(join(s.tmpDir ?? '', TOOL_ENV_FILE));
+      expect(s.env.CLAUDE_ENV_FILE).toBe(`${s.tmpDir}${CLAUDE_TMP_ENV}`);
       expect(readFileSync(s.env.CLAUDE_ENV_FILE ?? '', 'utf8')).toContain(
         `export XDG_RUNTIME_DIR='${s.tmpDir}/claude-`,
       );
@@ -707,7 +726,7 @@ describe.runIf(linux)('sessionSandbox', () => {
     });
     try {
       expect(s.sandboxTmpDir).toMatch(new RegExp(`^${home}/\\.tacet-c-\\w{6}$`));
-      const file = join(s.sandboxTmpDir ?? '', TOOL_ENV_FILE);
+      const file = `${s.sandboxTmpDir}${CLAUDE_TMP_ENV}`;
       expect(s.env).toEqual({
         TMPDIR: s.tmpDir,
         CLAUDE_CODE_TMPDIR: s.sandboxTmpDir,
@@ -781,7 +800,7 @@ describe.runIf(linux)('sessionSandbox', () => {
     });
     try {
       expect(s.env.CLAUDE_ENV_FILE).toBeUndefined();
-      expect(readdirSync(s.sandboxTmpDir ?? '')).toEqual([]);
+      expect(existsSync(`${s.sandboxTmpDir}${CLAUDE_TMP_ENV}`)).toBe(false);
       expect(s.warnings).toEqual([
         "this session's sandboxed commands keep no toolchain caches (npm, pnpm, pip) from one command to the next, and pnpm 12.8.2+ can't install: CLAUDE_ENV_FILE is already set, and Tacet gives them their cache dirs through it (#399)",
       ]);
@@ -795,25 +814,52 @@ describe.runIf(linux)('sessionSandbox', () => {
       bash: true,
       cwd,
       home,
-      env: { npm_config_cache: join(home, '.npm'), PIP_CACHE_DIR: '/x' },
+      env: {
+        npm_config_cache: join(home, '.npm'),
+        PNPM_CONFIG_STORE_DIR: '/s',
+        PIP_CACHE_DIR: '/x',
+        // Tacet's own value: nothing to say.
+        pnpm_config_virtual_store_type: 'project',
+      },
       root,
       roots: away(),
     });
     try {
       expect(s.warnings).toEqual(
-        ['npm_config_cache', 'PIP_CACHE_DIR'].map(
-          (n) =>
-            `this session's sandboxed commands get ${n} set to a cache dir of the session's own, not the one in its environment, which the narrowing hides or makes read-only (#399)`,
+        [
+          ['npm_config_cache', 'npm_config_cache'],
+          ['pnpm_config_store_dir', 'PNPM_CONFIG_STORE_DIR'],
+          ['PIP_CACHE_DIR', 'PIP_CACHE_DIR'],
+        ].map(
+          ([n, as]) =>
+            `this session's sandboxed commands get ${n} set by Tacet, not the ${as} in its environment: their caches are the session's own (#399)`,
         ),
       );
-      expect(readFileSync(s.env.CLAUDE_ENV_FILE ?? '', 'utf8')).toMatch(
-        /^export npm_config_cache='.*\/claude-\d+\/tool-caches\/npm'$/m,
-      );
+      const script = readFileSync(s.env.CLAUDE_ENV_FILE ?? '', 'utf8');
+      expect(script).toMatch(/^export npm_config_cache='.*\/claude-\d+\/tool-caches\/npm'$/m);
+      // The other spelling, which pnpm takes over this one, is unset first.
+      expect(script).toMatch(/^unset .*\bPNPM_CONFIG_STORE_DIR\b/m);
     } finally {
       for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
     }
     // Released with the dir.
     expect(existsSync(s.env.CLAUDE_ENV_FILE ?? '')).toBe(false);
+  });
+
+  it("says so, and starts, when the env file can't be written (#399)", () => {
+    unwritable.suffix = CLAUDE_TMP_ENV;
+    const s = sessionSandbox({ bash: true, cwd, home, env: {}, root, roots: away() });
+    try {
+      const file = `${s.sandboxTmpDir}${CLAUDE_TMP_ENV}`;
+      expect(s.env.CLAUDE_ENV_FILE).toBeUndefined();
+      expect(s.settings?.sandbox.filesystem.denyWrite).not.toContain(file);
+      expect(existsSync(file)).toBe(false);
+      expect(s.warnings).toEqual([
+        `this session's sandboxed commands keep no toolchain caches (npm, pnpm, pip) from one command to the next, and pnpm 12.8.2+ can't install: can't write ${file}: ENOSPC: no space left on device, open '${file}' (#399)`,
+      ]);
+    } finally {
+      for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
+    }
   });
 
   it('releases both dirs when it fails after making them', () => {
