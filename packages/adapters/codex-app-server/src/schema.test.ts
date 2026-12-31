@@ -125,6 +125,32 @@ describe(`codex app-server schema (pinned ${CODEX_VERSION})`, () => {
     }
   });
 
+  it('takes `approvalsReviewer: user` where the adapter sends it, and answers with it (#411)', () => {
+    // Its definition, followed from the property: `anyOf` [ref, null] in params, `allOf` in answers.
+    const reviewer = (file: string, field: 'params' | 'answer') => {
+      const schema = JSON.parse(read(`v2/${file}.json`));
+      const prop = schema.properties?.approvalsReviewer;
+      expect(prop, `${file}.approvalsReviewer`).toBeDefined();
+      const refs: string[] = [...(prop.anyOf ?? []), ...(prop.allOf ?? []), prop]
+        .map((p: { $ref?: string }) => p.$ref)
+        .filter((r: string | undefined): r is string => r !== undefined);
+      expect(refs, file).toEqual(['#/definitions/ApprovalsReviewer']);
+      if (field === 'answer') expect(schema.required, file).toContain('approvalsReviewer');
+      return schema.definitions.ApprovalsReviewer.enum as string[];
+    };
+    for (const f of [
+      'ThreadStartParams',
+      'ThreadResumeParams',
+      'ThreadForkParams',
+      'TurnStartParams',
+    ]) {
+      expect(reviewer(f, 'params'), f).toContain('user');
+    }
+    for (const f of ['ThreadStartResponse', 'ThreadResumeResponse', 'ThreadForkResponse']) {
+      expect(reviewer(f, 'answer'), f).toContain('user');
+    }
+  });
+
   it('has the source-thread fields a fork reads and the fork params it sends (#175)', () => {
     expect(JSON.parse(read('v2/ThreadReadParams.json')).properties).toHaveProperty('threadId');
     const thread = JSON.parse(read('v2/ThreadReadResponse.json')).definitions.Thread.properties;

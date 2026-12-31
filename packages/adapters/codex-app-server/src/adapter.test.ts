@@ -369,6 +369,43 @@ describe('CodexAppServerAdapter with a fake app-server', () => {
     });
   });
 
+  it('asks for the user as approvals reviewer on every thread request and turn (#411)', async () => {
+    const adapter = make('split-delta');
+    const h = await adapter.start({ cwd: root });
+    const tap = new EventTap(adapter.events(h));
+    await adapter.send(h, { text: 'A' });
+    await adapter.send(h, { text: 'B' });
+    const idle = (e: { t: string; state?: string }) => e.t === 'status' && e.state === 'idle';
+    const end1 = await tap.waitFor(idle, 5000, 0);
+    await tap.waitFor(idle, 5000, end1.index + 1);
+    await adapter.close(h);
+    await adapter.close(
+      await adapter.start({ cwd: root, resume: { vendorSessionId: 'thread-1' } }),
+    );
+    await adapter.close(
+      await adapter.start({ cwd: root, resume: { vendorSessionId: 'thread-1', fork: true } }),
+    );
+    const sent = (method: string) =>
+      clientLog()
+        .filter((m) => m.method === method)
+        .map((m) => m.params.approvalsReviewer);
+    expect(sent('thread/start')).toEqual(['user']);
+    expect(sent('thread/resume')).toEqual(['user']);
+    expect(sent('thread/fork')).toEqual(['user']);
+    expect(sent('turn/start')).toEqual(['user', 'user']);
+  });
+
+  it('refuses a thread whose approvals another reviewer would decide (#411)', async () => {
+    const adapter = make('auto-reviewer');
+    for (const resume of [undefined, { vendorSessionId: 'thread-1' }]) {
+      await expect(adapter.start({ cwd: root, ...(resume ? { resume } : {}) })).rejects.toThrow(
+        /routes this thread's approvals to "auto_review", not to Tacet/,
+      );
+    }
+    // Refused before any turn: nothing reached the model.
+    expect(clientLog().filter((m) => m.method === 'turn/start')).toEqual([]);
+  });
+
   it('keeps send order when an earlier send waits on the effort check', async () => {
     const adapter = make('models-slow');
     const h = await adapter.start({ cwd: root });

@@ -1,11 +1,55 @@
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import type { SendOptions, SessionHandle } from '@tacet/core';
 import { assertConformance, EventTap, formatResults, runConformance } from '@tacet/core/testing';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CodexAppServerAdapter } from './adapter.js';
 import { codexFixtureDir } from './testing/fixture-dir.js';
 import { type MockResponsesApi, startMockResponsesApi } from './testing/mock-responses-api.js';
+
+/**
+ * A stand-in `codex` entry point that runs the pinned one and records every JSON-RPC line each
+ * way into `log`, so a test can see what the adapter sent and what Codex answered (#411).
+ */
+function recordingCodex(dir: string, log: string): string {
+  const real = join(
+    dirname(createRequire(import.meta.url).resolve('@openai/codex/package.json')),
+    'bin',
+    'codex.js',
+  );
+  const path = join(dir, 'recording-codex.mjs');
+  writeFileSync(
+    path,
+    `import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+const child = spawn(process.execPath, [${JSON.stringify(real)}, ...process.argv.slice(2)], {
+  stdio: ['pipe', 'pipe', 'inherit'],
+});
+const tee = (dir) => {
+  let buf = '';
+  return (chunk) => {
+    buf += chunk;
+    for (let i = buf.indexOf('\\n'); i >= 0; i = buf.indexOf('\\n')) {
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify({ dir, line: buf.slice(0, i) }) + '\\n');
+      buf = buf.slice(i + 1);
+    }
+  };
+};
+const sent = tee('in');
+const answered = tee('out');
+process.stdin.setEncoding('utf8');
+child.stdout.setEncoding('utf8');
+child.stdin.on('error', () => {});
+process.stdin.on('data', (c) => { sent(c); child.stdin.write(c); });
+process.stdin.on('end', () => child.stdin.end());
+child.stdout.on('data', (c) => { answered(c); process.stdout.write(c); });
+for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => child.kill(s));
+child.on('exit', (code, signal) => (signal ? process.kill(process.pid, signal) : process.exit(code ?? 1)));
+`,
+  );
+  return path;
+}
 
 /**
  * Runs the real `codex app-server` (pinned @openai/codex) against a local mock of the Responses
@@ -226,6 +270,81 @@ describe('CodexAppServerAdapter conformance (real codex, mock Responses API)', (
     const luna = api.requests.findLast((r) => r.text === 'SAY luna');
     expect(luna).toMatchObject({ model: 'gpt-6-luna', effort: 'xhigh' });
     await adapter.close(h);
+  });
+
+  it('asks for `approvalsReviewer: user`, and approvals reach Tacet (#411)', {
+    timeout: 180_000,
+  }, async () => {
+    const log = join(root, 'rpc.jsonl');
+    const recorded = new CodexAppServerAdapter({
+      authRoute: 'api_key',
+      apiBaseUrl: api.url,
+      approvalPolicy: 'untrusted',
+      config: { 'features.plugins': false },
+      codexPath: recordingCodex(root, log),
+      baseEnv: {
+        PATH: process.env.PATH,
+        HOME: home,
+        CODEX_HOME: join(home, '.codex'),
+        OPENAI_API_KEY: 'placeholder-not-a-real-key',
+      },
+    });
+    const h1 = await recorded.start({ cwd: worktree, model: 'gpt-5.5' });
+    const tap = new EventTap(recorded.events(h1));
+    await recorded.send(h1, { text: 'RUN_TOOL' });
+    const req = await tap.waitFor((e) => e.t === 'approval.request', 60_000);
+    if (req.event.t !== 'approval.request') throw new Error('not an approval request');
+    await recorded.respond(h1, req.event.id, { kind: 'reject', persist: false });
+    await tap.waitFor((e) => e.t === 'status' && e.state === 'idle', 60_000, req.index);
+    await recorded.close(h1);
+    const id = h1.vendorSessionId as string;
+    await recorded.close(await recorded.start({ cwd: worktree, resume: { vendorSessionId: id } }));
+    await recorded.close(
+      await recorded.start({
+        cwd: worktree,
+        model: 'gpt-5.5',
+        resume: { vendorSessionId: id, fork: true },
+      }),
+    );
+
+    type Rpc = {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      result?: Record<string, unknown>;
+    };
+    const lines = readFileSync(log, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { dir: 'in' | 'out'; line: string })
+      .map((l) => ({ dir: l.dir, msg: JSON.parse(l.line) as Rpc }));
+    const sent = (method: string) =>
+      lines.filter((l) => l.dir === 'in' && l.msg.method === method).map((l) => l.msg);
+    // Each process numbers its requests from the start, so answers are matched in order.
+    const answers = (method: string) =>
+      lines.flatMap((l, i) => {
+        if (l.dir !== 'in' || l.msg.method !== method) return [];
+        const a = lines
+          .slice(i + 1)
+          .find((x) => x.dir === 'out' && x.msg.id === l.msg.id && !x.msg.method);
+        return a ? [a.msg.result?.approvalsReviewer] : [];
+      });
+    for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
+      expect(
+        sent(method).map((m) => m.params?.approvalsReviewer),
+        method,
+      ).toEqual(['user']);
+      // The pinned binary reports the reviewer in force as `user` (#411).
+      expect(answers(method), method).toEqual(['user']);
+    }
+    expect(sent('turn/start').map((m) => m.params?.approvalsReviewer)).toEqual(['user']);
+    // Codex asked Tacet, rather than a reviewer of its own deciding.
+    expect(
+      lines.filter(
+        (l) => l.dir === 'out' && l.msg.method === 'item/commandExecution/requestApproval',
+      ),
+    ).toHaveLength(1);
+    expect(lines.some((l) => l.dir === 'out' && /guardian/i.test(l.msg.method ?? ''))).toBe(false);
   });
 
   it('keeps the Worker MCP token off the command line and off disk', {
