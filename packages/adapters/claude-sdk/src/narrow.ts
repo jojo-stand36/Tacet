@@ -458,9 +458,10 @@ export const TOOL_CACHES = 'tool-caches';
 
 /**
  * Each variable that points a tool's cache into `TOOL_CACHES`, and its dir there (#399): npm's
- * `cache` (`npm_config_cache`, npm 11), pnpm 11+'s `storeDir` and `cacheDir` (pnpm reads only
- * `pnpm_config_*`, checked on 12.18.0; pnpm 10 reads `npm_config_store_dir` instead, which npm 11
- * warns of on every command, so it is not set) and pip's `--cache-dir` (`PIP_CACHE_DIR`).
+ * `cache` (`npm_config_cache`, npm 11), pnpm 12's `storeDir` and `cacheDir` (checked on 12.18.0,
+ * which reads only `pnpm_config_*`; 11 not checked; pnpm 10 reads `npm_config_store_dir` instead,
+ * which npm 11 warns of on every command, so it is not set) and pip's `--cache-dir`
+ * (`PIP_CACHE_DIR`).
  * Not `XDG_CACHE_HOME`: Claude Code 2.1.319's scrub removes it (and `CARGO_HOME`, the other
  * `XDG_*_HOME` dirs and `XDG_RUNTIME_DIR`) from its commands' environment, seen live.
  */
@@ -687,7 +688,8 @@ export function sessionSandbox(opts: {
       try {
         writeFileSync(file, exportScript(vars), { mode: 0o600, flag: 'wx' });
         env.CLAUDE_ENV_FILE = file;
-        narrowed.settings.sandbox.filesystem.denyWrite.push(file);
+        // By its real path, as every other deny (a temp root reached through a link, macOS's /tmp).
+        narrowed.settings.sandbox.filesystem.denyWrite.push(real(file));
       } catch (err) {
         // Only a file this wrote part of: the name is the fresh dir's, so none was there.
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') rmSync(file, { force: true });
