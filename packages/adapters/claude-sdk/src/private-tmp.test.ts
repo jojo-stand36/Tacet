@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { liveMountCheck, residueRecord, residueSnapshot } from './placeholders.js';
 import {
   CLAUDE_TMP_BUDGET,
+  CLAUDE_TMP_ENV,
   claudeTmpEnv,
   makeClaudeTmpdir,
   refuseSharedCwd,
@@ -120,9 +121,12 @@ describe.runIf(linux)('makeClaudeTmpdir and releaseClaudeTmpdir', () => {
     writeFileSync(join(deep, 'p'), '');
     chmodSync(join(deep, 'p'), 0o444);
     chmodSync(deep, 0o500);
+    // The env file a narrowed session's commands run, beside the dir (#399).
+    writeFileSync(`${dir}${CLAUDE_TMP_ENV}`, 'export X=1\n');
     releaseClaudeTmpdir(dir);
     expect(existsSync(dir)).toBe(false);
     expect(existsSync(`${dir}.owner`)).toBe(false);
+    expect(existsSync(`${dir}${CLAUDE_TMP_ENV}`)).toBe(false);
   });
 
   it('makes no dir, and warns, when Claude would fall back to the shared dir', () => {
@@ -429,6 +433,37 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     }
   });
 
+  it('keeps the private dir, its record and its env file while that is a mount point (#399)', () => {
+    const { dir } = makeClaudeTmpdir(root, 'linux');
+    if (!dir) throw new Error('no dir');
+    const env = `${dir}${CLAUDE_TMP_ENV}`;
+    writeFileSync(env, 'export X=1\n');
+    // A sandboxed command still runs with the file's write deny bound over it.
+    const holding = () => liveMountCheck(() => [`1 1 0:5 / ${env} ro - ext4 e rw`], 'linux');
+    const kept = releaseSessionResidue([{ tmpDir: dir }], holding);
+    expect(kept).toEqual([{ tmpDir: dir, skipped: [] }]);
+    expect([existsSync(dir), existsSync(env), existsSync(`${dir}.owner`)]).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(releaseSessionResidue(kept, () => liveMountCheck(() => [''], 'linux'))).toEqual([]);
+    expect([existsSync(dir), existsSync(env), existsSync(`${dir}.owner`)]).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    // A dead host's, in the sweep, the same way.
+    const left = leftDir('tacet-c-envmnt', { host: deadPid(), ns: ns() });
+    writeFileSync(`${left}${CLAUDE_TMP_ENV}`, 'export X=1\n');
+    const held = () =>
+      liveMountCheck(() => [`1 1 0:5 / ${left}${CLAUDE_TMP_ENV} ro - ext4 e rw`], 'linux');
+    expect(sweepClaudeTmpdirs(root, undefined, held)).toBe(0);
+    expect(existsSync(`${left}${CLAUDE_TMP_ENV}`)).toBe(true);
+    expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(1);
+    expect(existsSync(`${left}${CLAUDE_TMP_ENV}`)).toBe(false);
+  });
+
   it('keeps the private dir and its record while a mount point lies inside it (#391)', () => {
     const { dir } = makeClaudeTmpdir(root, 'linux');
     if (!dir) throw new Error('no dir');
@@ -611,15 +646,19 @@ describe.runIf(linux)('sweepClaudeTmpdirs', () => {
     expect(existsSync(dir)).toBe(true);
   });
 
-  it('removes a record whose dir is gone, and only that', () => {
+  it('removes a record or env file whose dir is gone, and only that', () => {
     const owner = JSON.stringify({ host: process.pid, ns: ns() });
     writeFileSync(join(root, 'tacet-c-gggggg.owner'), owner);
     writeFileSync(join(root, 'tacet-c-gggggg.owner.123'), owner);
+    writeFileSync(join(root, `tacet-c-gggggg${CLAUDE_TMP_ENV}`), 'export X=1\n');
     leftDir('tacet-c-hhhhhh', { host: process.pid, ns: ns() });
+    writeFileSync(join(root, `tacet-c-hhhhhh${CLAUDE_TMP_ENV}`), 'export X=1\n');
     expect(sweepClaudeTmpdirs(root, undefined, noMounts)).toBe(0);
     expect(existsSync(join(root, 'tacet-c-gggggg.owner'))).toBe(false);
+    expect(existsSync(join(root, `tacet-c-gggggg${CLAUDE_TMP_ENV}`))).toBe(false);
     expect(existsSync(join(root, 'tacet-c-gggggg.owner.123'))).toBe(true);
     expect(existsSync(join(root, 'tacet-c-hhhhhh.owner'))).toBe(true);
+    expect(existsSync(join(root, `tacet-c-hhhhhh${CLAUDE_TMP_ENV}`))).toBe(true);
   });
 
   it('returns 0 for a root that is not there', () => {
