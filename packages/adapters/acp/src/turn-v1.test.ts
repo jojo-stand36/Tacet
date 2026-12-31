@@ -6,6 +6,7 @@ import {
   approvalChoices,
   newTurnState,
   permissionOutcome,
+  startTurn,
   stopState,
   turnUsage,
   updateToEvents,
@@ -71,6 +72,10 @@ describe('ACP v1 prompt turn (recorded Gemini CLI 0.67.0 transcripts)', () => {
     });
     expect(r.end).toEqual({ state: 'idle' });
     expect(r.usage).toMatchObject({ inputTokens: 240, outputTokens: 16, contextMax: 1048576 });
+    // Gemini names no model in `_meta` (#418): its usage maps as before, with none.
+    expect([...r.events.filter((e) => e.t === 'usage'), r.usage]).not.toContainEqual(
+      expect.objectContaining({ model: expect.anything() }),
+    );
   });
 
   it('reject: answers Gemini’s reject option, whose id is `cancel`; the tool fails', () => {
@@ -173,5 +178,91 @@ describe('ACP v1 prompt turn (recorded Gemini CLI 0.67.0 transcripts)', () => {
       usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
     } as unknown as Parameters<typeof turnUsage>[0];
     expect(turnUsage(plain, newTurnState())).not.toHaveProperty('cacheReadTokens');
+  });
+});
+
+/**
+ * claude-agent-acp's usage as it sends it: two turns recorded from the pinned 0.101.0 against the
+ * mock Messages API (the `vendor-acp.conformance.test.ts` setup, a session started with no model),
+ * on 2026-12-31. Kept: the prompts, the `usage_update` and message chunks, and the prompt responses.
+ */
+describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
+  const lines = readFileSync(
+    join(import.meta.dirname, '..', 'test', 'fixtures', 'claude-agent-acp-0.101.0-usage.jsonl'),
+    'utf8',
+  )
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as Line);
+
+  /** Each turn's events, as the adapter emits them: its updates, then the response's counts. */
+  function turns() {
+    const st = newTurnState();
+    const out: ReturnType<typeof updateToEvents>[] = [];
+    let cur: ReturnType<typeof updateToEvents> = [];
+    for (const l of lines) {
+      if (l.msg.method === 'session/prompt') startTurn(st);
+      else if (l.msg.method === 'session/update') {
+        cur.push(...updateToEvents(l.msg.params?.update as SessionUpdate, st));
+      } else if (l.dir === '<<' && l.msg.result) {
+        const u = turnUsage(l.msg.result as unknown as Parameters<typeof turnUsage>[0], st);
+        if (u) cur.push(u);
+        out.push(cur);
+        cur = [];
+      }
+    }
+    return out;
+  }
+
+  it('names the model from `_meta["_claude/model"]` on every usage event (#418)', () => {
+    const all = turns();
+    expect(all).toHaveLength(2);
+    for (const events of all) {
+      const usage = events.filter((e) => e.t === 'usage');
+      expect(usage.length).toBeGreaterThan(0);
+      for (const u of usage) expect(u).toMatchObject({ model: 'claude-opus-5-5' });
+      // The prompt response's token counts, which name no model of their own, carry it too.
+      expect(usage.at(-1)).toMatchObject({
+        inputTokens: 100,
+        outputTokens: 10,
+        model: 'claude-opus-5-5',
+      });
+    }
+  });
+
+  it('keeps the model for the turn, and ignores one that is not a string', () => {
+    const st = newTurnState();
+    const update = (meta?: unknown) =>
+      updateToEvents(
+        { sessionUpdate: 'usage_update', used: 1, size: 10, _meta: meta } as SessionUpdate,
+        st,
+      )[0];
+    expect(update()).not.toHaveProperty('model');
+    expect(update({ '_claude/model': 'claude-sonnet-5-5' })).toMatchObject({
+      model: 'claude-sonnet-5-5',
+    });
+    // An update without it, or with one that is no model id, keeps the last one named.
+    expect(update({ '_claude/origin': { kind: 'human' } })).toMatchObject({
+      model: 'claude-sonnet-5-5',
+    });
+    expect(update({ '_claude/model': 7 })).toMatchObject({ model: 'claude-sonnet-5-5' });
+    expect(update({ '_claude/model': '' })).toMatchObject({ model: 'claude-sonnet-5-5' });
+    expect(update(null)).toMatchObject({ model: 'claude-sonnet-5-5' });
+    // A later model replaces it (a model switch).
+    expect(update({ '_claude/model': 'claude-opus-5-5' })).toMatchObject({
+      model: 'claude-opus-5-5',
+    });
+    const r = {
+      stopReason: 'end_turn',
+      usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
+    } as unknown as Parameters<typeof turnUsage>[0];
+    expect(turnUsage(r, st)).toMatchObject({ model: 'claude-opus-5-5' });
+    expect(turnUsage(r, newTurnState())).not.toHaveProperty('model');
+    // The next turn names its own: one that names none falls back to the session's model.
+    startTurn(st);
+    expect(turnUsage(r, st)).not.toHaveProperty('model');
+    expect(update()).not.toHaveProperty('model');
+    // And the rest of the turn state stays.
+    expect(update()).toMatchObject({ contextUsed: 1, contextMax: 10 });
   });
 });

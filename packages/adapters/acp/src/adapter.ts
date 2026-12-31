@@ -60,6 +60,7 @@ import {
   approvalChoices,
   newTurnState,
   permissionOutcome,
+  startTurn,
   stopState,
   type TurnState,
   turnUsage,
@@ -818,6 +819,7 @@ export class AcpAdapter implements AgentAdapter {
         this.#setState(s, 'running');
         let state: SessionState = 'idle';
         let message: string | undefined;
+        startTurn(s.turn);
         try {
           const r = await s.conn.agent.request('session/prompt', {
             sessionId: s.acpSessionId,
