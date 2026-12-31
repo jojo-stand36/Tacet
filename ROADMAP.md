@@ -180,11 +180,13 @@ Global conductor, multi-repo registry, decision inbox, summary packets.
 Token-budget-driven fresh-session handoffs, model tiers, escalation ladder, cost ledger.
 
 - [ ] **Epic: Context handoff and cost tiering** — `epic` `P0` `human`
+- [ ] **ACP adapter: name the model of claude-agent-acp's usage from `_meta["_claude/model"]`** — `feature` `P1` `either`
 - [ ] **Automatic handoff: thresholds, packet generation, validation, reseed** — `feature` `P0` `claude`
 - [ ] **Cache rates in the user's `pricing:` config** — `feature` `P3` `either`
 - [ ] **Conductor & mini-conductor self-handoff** — `feature` `P1` `either`
 - [ ] **Context usage tracking per session** — `feature` `P0` `either`
 - [ ] **Cost ledger + budgets (per task/repo/day)** — `feature` `P1` `copilot`
+- [ ] **Cost ledger: price Bedrock and Vertex model ids as the PTY context gauge reads them** — `feature` `P2` `claude`
 - [ ] **Dated and "billed as" prices in the cost ledger's price table** — `feature` `P2` `either`
 - [ ] **Escalation ladder: retry with stronger model before asking a human** — `feature` `P1` `either`
 - [ ] **Gemini API prices for the cost ledger (and the Codex default model)** — `docs` `P2` `claude + human`
@@ -200,6 +202,7 @@ Token-budget-driven fresh-session handoffs, model tiers, escalation ladder, cost
 - [ ] **Threshold handoff for Workers without an MCP client** — `feature` `claude`
 - [ ] **Usage events: split out cache reads and writes, so the cost ledger can price them** — `feature` `P2` `claude`
 - [ ] **Use the cost ledger's headroom in the escalation gate and the session profile** — `feature` `P2` `claude`
+- [ ] **claude-acp: declare the USD cost claude-agent-acp already reports, and count each turn's cost once** — `feature` `P1` `claude`
 
 ## M4 · Visual & terminal UI
 
