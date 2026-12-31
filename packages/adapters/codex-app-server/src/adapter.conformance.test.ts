@@ -45,7 +45,12 @@ process.stdin.on('data', (c) => { sent(c); child.stdin.write(c); });
 process.stdin.on('end', () => child.stdin.end());
 child.stdout.on('data', (c) => { answered(c); process.stdout.write(c); });
 for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => child.kill(s));
-child.on('exit', (code, signal) => (signal ? process.kill(process.pid, signal) : process.exit(code ?? 1)));
+// On 'close', once Codex's output is all passed on; then end as Codex did.
+child.on('close', (code, signal) => {
+  if (!signal) return process.exit(code ?? 1);
+  process.removeAllListeners(signal);
+  process.kill(process.pid, signal);
+});
 `,
   );
   return path;

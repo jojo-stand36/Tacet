@@ -397,13 +397,23 @@ describe('CodexAppServerAdapter with a fake app-server', () => {
 
   it('refuses a thread whose approvals another reviewer would decide (#411)', async () => {
     const adapter = make('auto-reviewer');
-    for (const resume of [undefined, { vendorSessionId: 'thread-1' }]) {
+    for (const resume of [
+      undefined,
+      { vendorSessionId: 'thread-1' },
+      { vendorSessionId: 'thread-1', fork: true },
+    ]) {
       await expect(adapter.start({ cwd: root, ...(resume ? { resume } : {}) })).rejects.toThrow(
         /routes this thread's approvals to "auto_review", not to Tacet/,
       );
     }
     // Refused before any turn: nothing reached the model.
     expect(clientLog().filter((m) => m.method === 'turn/start')).toEqual([]);
+  });
+
+  it('refuses a thread whose answer names no approvals reviewer (#411)', async () => {
+    await expect(make('no-reviewer').start({ cwd: root })).rejects.toThrow(
+      /did not say who reviews this thread's approvals/,
+    );
   });
 
   it('keeps send order when an earlier send waits on the effort check', async () => {

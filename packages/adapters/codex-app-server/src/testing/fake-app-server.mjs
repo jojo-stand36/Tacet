@@ -63,7 +63,9 @@ rl.on('line', async (line) => {
   if (m.method === 'thread/start' || m.method === 'thread/resume' || m.method === 'thread/fork') {
     // As the real app-server, the answer names the reviewer in force; `auto-reviewer` reports
     // the one Codex picks for eligible sessions from 0.180.0, or that requirements force (#411).
-    const approvalsReviewer = mode === 'auto-reviewer' ? 'auto_review' : 'user';
+    // `no-reviewer` leaves it out.
+    const approvalsReviewer =
+      mode === 'auto-reviewer' ? 'auto_review' : mode === 'no-reviewer' ? undefined : 'user';
     send({
       id: m.id,
       result: { thread: { id: 'thread-1' }, model: 'fake-model', approvalsReviewer },

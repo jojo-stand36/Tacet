@@ -604,10 +604,15 @@ export class CodexAppServerAdapter implements AgentAdapter {
       // Managed requirements can overrule the reviewer asked for, with only a startup warning
       // (`apply_requirement_constrained_value` in `codex-rs/core/src/config/mod.rs`, 0.167.0 and
       // 0.180.0); the answer's `approvalsReviewer` (required there) says which one is in force.
-      // Any other would decide the Worker's approvals itself, so the session is refused (#411).
-      if (result.approvalsReviewer !== APPROVALS_REVIEWER) {
+      // Any other would decide the Worker's approvals itself, so the session is refused (#411),
+      // fail closed when the answer names none. The thread Codex made stays in its CODEX_HOME,
+      // unused (a fork's with the source's history), as after any other failed start.
+      const reviewer = result.approvalsReviewer;
+      if (reviewer !== APPROVALS_REVIEWER) {
         throw new Error(
-          `app-server routes this thread's approvals to ${JSON.stringify(result.approvalsReviewer ?? null)}, not to Tacet ("${APPROVALS_REVIEWER}"); a Codex requirements file may force it`,
+          reviewer === undefined
+            ? `app-server did not say who reviews this thread's approvals, so they may not reach Tacet ("${APPROVALS_REVIEWER}")`
+            : `app-server routes this thread's approvals to ${JSON.stringify(reviewer)}, not to Tacet ("${APPROVALS_REVIEWER}"); a Codex requirements file may force it`,
         );
       }
       const threadModel = str(result.model) ?? model;
