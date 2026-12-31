@@ -33,16 +33,22 @@ export interface TurnState {
    */
   model?: string;
   /**
-   * A cost was reported in this turn (#420). claude-agent-acp reports the session's cost on the
-   * `usage_update` at the turn's result, before the prompt response that carries the turn's token
-   * counts (seen live on 0.101.0): those counts are then marked as covered (`costUsd: 0`), so the
-   * ledger does not price them again on top of the cost.
+   * The agent's cost covers the token counts on the turn's prompt response (#420,
+   * `AcpAgentSpec.costCoversTurnUsage`): claude-agent-acp reports the session's cost on the
+   * `usage_update` at the turn's result, after its last model call and before the response
+   * (seen live on 0.101.0).
    */
+  costCoversTurnUsage: boolean;
+  /** A cost was reported in this turn: with `costCoversTurnUsage`, the response's counts are covered. */
   costInTurn?: boolean;
 }
 
-export function newTurnState(): TurnState {
-  return { finished: new Set(), costUsd: 0 };
+export function newTurnState(opts: { costCoversTurnUsage?: boolean } = {}): TurnState {
+  return {
+    finished: new Set(),
+    costUsd: 0,
+    costCoversTurnUsage: opts.costCoversTurnUsage === true,
+  };
 }
 
 /** A new prompt turn begins: what the last turn named is not this one's. */
@@ -151,10 +157,11 @@ export function turnUsage(r: PromptResponse, st: TurnState): AgentEvent | undefi
     ...(st.context ? { contextUsed: st.context.used, contextMax: st.context.size } : {}),
     // The model the agent last named (#418): the response's own counts name none.
     ...(st.model ? { model: st.model } : {}),
-    // Covered by the cost already reported in this turn (#420): a cost is a session total, so it
-    // covers every call up to it, and the ledger is told not to price these tokens again. A turn
-    // that reported none leaves them to be priced, until a later cost takes the estimate back.
-    ...(st.costInTurn ? { costUsd: 0 } : {}),
+    // Covered by the cost already reported in this turn, for an agent that reports it after the
+    // turn's last model call (#420): the ledger is told not to price these tokens again. A turn
+    // that reported none, or another agent, leaves them to be priced, until a later cost takes
+    // the estimate back.
+    ...(st.costCoversTurnUsage && st.costInTurn ? { costUsd: 0 } : {}),
     source: 'reported',
   };
 }

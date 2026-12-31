@@ -367,7 +367,7 @@ export class AcpAdapter implements AgentAdapter {
         state: 'idle',
         secrets,
         deltas: new DeltaScrubber(secrets),
-        turn: newTurnState(),
+        turn: newTurnState({ costCoversTurnUsage: spec.costCoversTurnUsage === true }),
         approvals: new Map(),
         queue: [],
         turning: false,

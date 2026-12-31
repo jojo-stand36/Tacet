@@ -41,6 +41,14 @@ export interface AcpAgentSpec {
    */
   claudeHostToken?: boolean;
   /**
+   * The agent reports its cost (a session total) only after the turn's last model call, before
+   * the prompt response, so a cost reported in a turn covers the token counts on that turn's
+   * response (#420): they are then marked covered (`costUsd: 0`) and not priced again. Set only
+   * where that order is verified; elsewhere the counts are priced until a later cost takes the
+   * estimate back.
+   */
+  costCoversTurnUsage?: boolean;
+  /**
    * What this agent supports through this adapter. Declared, not negotiated: a declared resume
    * still fails at start if the agent's `initialize` offers neither `session/resume` nor
    * `session/load`, and a declared `fork: 'native'` (which needs `resume`) is only attempted when
@@ -222,9 +230,14 @@ export const CLAUDE_ACP_AGENT: AcpAgentSpec = {
     // `total_cost_usd`, a session total (0.101.0 `dist/acp-agent.js`, 0.120.1
     // `dist/v1/acp-agent.js`; seen live on 0.101.0, #420). `estimated`, as for claude-sdk, which
     // reports the same figure: Claude Code computes it from its own prices, it is not billing
-    // data. A turn that reaches no result with a model response (an error first) reports none.
+    // data. A turn that reaches no result with a model response (an error first) reports none,
+    // and its tokens are priced from the table (unpriced where it has no price). Read in 0.101.0
+    // and 0.120.1 only: an older claude-agent-acp on `PATH` may send no cost.
     usage: { live: true, context: true, cost: 'estimated' },
   },
+  // The cost comes at the turn's result, after its last model call and before the prompt
+  // response (0.101.0 `dist/acp-agent.js`; seen live, #420).
+  costCoversTurnUsage: true,
   verifiedVersion: '@agentclientprotocol/claude-agent-acp 0.101.0',
   home: { env: 'CLAUDE_CONFIG_DIR', files: {} },
   // A session's own files in its config dir (#232), read from the Agent SDK 0.3.318 binary that

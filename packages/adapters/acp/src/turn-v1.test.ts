@@ -204,7 +204,8 @@ describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
 
   /** Each turn's events, as the adapter emits them: its updates, then the response's counts. */
   function turns() {
-    const st = newTurnState();
+    // As the adapter makes it for `CLAUDE_ACP_AGENT`, which sets `costCoversTurnUsage`.
+    const st = newTurnState({ costCoversTurnUsage: true });
     const out: ReturnType<typeof updateToEvents>[] = [];
     let cur: ReturnType<typeof updateToEvents> = [];
     for (const l of lines) {
@@ -300,7 +301,7 @@ describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
   });
 
   it('leaves a turn that reported no cost to be priced, until a later cost (#420)', () => {
-    const st = newTurnState();
+    const st = newTurnState({ costCoversTurnUsage: true });
     const r = {
       stopReason: 'end_turn',
       usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 },
@@ -327,6 +328,14 @@ describe('claude-agent-acp 0.101.0 usage (recorded)', () => {
     startTurn(st);
     expect(cost(0.5)).toMatchObject({ costUsd: 0 });
     expect(turnUsage(r, st)).toMatchObject({ costUsd: 0 });
+    // An agent whose order is not known to be claude-agent-acp's: never marked, always priced.
+    const other = newTurnState();
+    startTurn(other);
+    updateToEvents(
+      { sessionUpdate: 'usage_update', used: 1, size: 10, cost: { amount: 1, currency: 'USD' } },
+      other,
+    );
+    expect(turnUsage(r, other)).not.toHaveProperty('costUsd');
   });
 
   it('keeps the model for the turn, and ignores one that is not a string', () => {
