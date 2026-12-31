@@ -52,11 +52,15 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **CLI: tacet run / status / attach / logs (standalone mode)** — `feature` `P1` `claude`
 - [ ] **Cap or rotate the background run's log (tacet run --detach)** — `chore` `P3` `either`
 - [ ] **Check how far Claude's sandbox lets a Worker's commands write under the scrub, and narrow it to the checkout** — `spike` `P1` `claude + human`
+- [ ] **Check what Claude Workers rely on that `CLAUDE_CONFIG_DIR` stops loading from Claude Code 2.1.347** — `spike` `P2` `claude`
 - [ ] **Chore: fail CI when capability matrix dates are stale for active surfaces** — `chore` `P2` `claude`
+- [ ] **Claude SDK adapter: choose `settingsDelivery` before moving the SDK pin past its deprecation** — `feature` `P2` `claude`
 - [ ] **Claude SDK adapter: keep Worker transcripts out of the user's ~/.claude and discard them** — `feature` `P2` `claude`
 - [ ] **Claude SDK sessions load the checkout's .claude settings and hooks: set settingSources: []** — `feature` `P0` `claude`
 - [ ] **Claude Workers can find a host OAuth token at Claude Code's fixed well-known path** — `feature` `P1` `claude + human`
 - [ ] **Claude Workers: turn Bash off at the source and enable Glob/Grep (closes the #200 gaps)** — `feature` `P1` `claude`
+- [ ] **Claude sessions with narrowed write roots: decide on a per-session `CARGO_HOME` for cargo** — `feature` `P2` `claude + human`
+- [ ] **Claude sessions with narrowed write roots: pnpm 10's store, Go and uv caches, and installs into read-only toolchain prefixes** — `feature` `P2` `claude`
 - [ ] **Claude's sandbox leaves a .git placeholder skeleton in /tmp (an ancestor or write-allowed dir), and Tacet then takes /tmp for a repo** — `feature` `P2` `claude`
 - [ ] **Clean up orphaned Worker processes after a Mini-conductor crash** — `feature` `P1` `claude`
 - [ ] **Clear a crashed Claude session's sandbox placeholders when its task is canceled while no run is live** — `chore` `P3` `claude`
@@ -68,6 +72,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **Codex Workers: a private TMPDIR per Worker so a repo under /tmp can be isolated** — `feature` `P3` `claude`
 - [ ] **Codex adapter: close() should wait for the whole process group** — `feature` `P2` `claude`
 - [ ] **Codex adapter: report a self-exit only once the process group is gone** — `feature` `P2` `claude`
+- [ ] **Codex adapter: set `approvalsReviewer` to `user` before moving the pin to 0.180 or later** — `feature` `P1` `claude`
 - [ ] **Codex fork keeps the source thread's model** — `feature` `P2` `claude`
 - [ ] **Codex in a PTY: a prompt ending in @token is not submitted; check pasted image paths** — `feature` `P2` `claude`
 - [ ] **Codex isolation test: commit probe times out at 10s on macOS when git's first run is slow** — `chore` `P3` `either`
@@ -102,6 +107,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **ReDoS: quadratic fence-stripping regex on reviewer and planner replies** — `feature` `P1` `claude`
 - [ ] **Record Mini-conductor maintenance failures as events, and stop re-checking kept checkouts** — `feature` `P2` `claude`
 - [ ] **Record crash-placeholder cleanup failures as maintenance problems** — `chore` `P3` `claude`
+- [ ] **Release a Claude session's private temp dir without blocking the Mini-conductor's event loop** — `feature` `P2` `either`
 - [ ] **Remove the empty git config.lock Claude's sandbox leaves when it dies mid-command** — `feature` `P2` `claude`
 - [ ] **Remove the sandbox mount points Claude Code leaves when it dies mid-command** — `feature` `P2` `claude`
 - [ ] **Remove worktrees automatically once their task's work is merged (setting)** — `feature` `P2` `claude`
@@ -189,6 +195,8 @@ Token-budget-driven fresh-session handoffs, model tiers, escalation ladder, cost
 - [ ] **PTY Workers: context-pressure injection through a UserPromptSubmit hook** — `feature` `P2` `claude`
 - [ ] **Per-session model, effort and context-size selection** — `feature` `P1` `claude`
 - [ ] **Price 1-hour Anthropic cache writes at the 1-hour rate** — `feature` `P3` `either`
+- [ ] **Price Codex's current default model (`gpt-6.2-sol`, `gpt-6.3-astra`) in the cost ledger** — `docs` `P2` `claude + human`
+- [ ] **Price and gauge Claude Opus 5.6 and Sonnet 5.6 (`claude-opus-5-6`, `claude-sonnet-5-6`)** — `feature` `P1` `either`
 - [ ] **Threshold handoff for Workers without an MCP client** — `feature` `claude`
 - [ ] **Usage events: split out cache reads and writes, so the cost ledger can price them** — `feature` `P2` `claude`
 - [ ] **Use the cost ledger's headroom in the escalation gate and the session profile** — `feature` `P2` `claude`

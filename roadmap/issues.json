@@ -580,6 +580,17 @@
       "body": "Found by #358. ARCHITECTURE §6 says Claude's sandbox makes the working directory and `<temp dir>/claude-<uid>` its write roots. Under `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, which API-key Claude Workers run with (#150), Claude Code 2.1.319's own sandbox config for the scrub (`nLs()` in the bundled binary) also allows writes to `/home`, `/root`, `/tmp`, `/var`, `/opt`, `/run` and `/mnt`, minus its deny list (shell profiles, `.gitconfig`, `.ssh`, `.netrc`, lockfiles, `.git/hooks` and the like). `SRT_DEBUG=1` lists them as write paths, and a sandboxed `touch` outside the cwd and the temp dir succeeded, as root in a container and, in review, as a non-root user (uid 999) writing elsewhere in its own home. So a sandboxed command can write the user's other repos and files under their home that file modes allow, outside the deny list. Also seen as root: a cwd whose ancestor belongs to another uid makes every command fail with `bwrap: Can't create file at <ancestor>/.mcp.json: Permission denied`.\n\n### Tasks\n- [ ] Verify live as a non-root user with bubblewrap, beyond the one write seen in #358's review: which paths outside the checkout and the session's temp dir a sandboxed Bash command can write, on the pinned Claude Code\n- [ ] Check against Claude Code's primary docs and binary whether a setting Tacet passes (for example `sandbox.filesystem` rules) can narrow those write roots under the scrub, and record what was verified\n- [ ] If it can, propose the setting; if not, write down the residual risk in ARCHITECTURE §6 for the owner to accept or not\n- [ ] Note macOS separately (unverified)\n\n### Acceptance criteria\n- The capability matrix states, verified live as a non-root user, where a sandboxed Claude command can write under the scrub\n- ARCHITECTURE §6 states the write roots correctly, and either a narrowing setting is in a follow-up issue or the residual risk is written down\n\n_See #358, #150, #53 and docs/adapters/capability-matrix.md._"
     },
     {
+      "title": "Check what Claude Workers rely on that `CLAUDE_CONFIG_DIR` stops loading from Claude Code 2.1.347",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:spike",
+        "area:adapters",
+        "priority:p2",
+        "agent:claude"
+      ],
+      "body": "Found in the 2026-12-31 capability matrix refresh (#405). Claude Code 2.1.347 (breaking): with `CLAUDE_CONFIG_DIR` set, `~/.claude` instructions stop loading (the CHANGELOG says to add `@~/.claude/CLAUDE.md` to keep them). Workers with their own config dir (#237: claude-sdk, `pty:claude`, `acp:claude-acp`) set `CLAUDE_CONFIG_DIR`. `pty:claude` and `acp:claude-acp` run the user's own binaries, so they may already be on 2.1.347 or later; claude-sdk will be once its pin (2.1.319) moves.\n\n### Tasks\n- [ ] List what Tacet expects a Worker to load from the user's `~/.claude` (instructions, settings, skills, plugins), if anything, given `--setting-sources ''` and `settingSources: []` (#181)\n- [ ] Check on a current Claude Code which of those still load with `CLAUDE_CONFIG_DIR` set, and record it in the matrix\n- [ ] If something Tacet relies on stops loading, open an issue for it\n\n### Acceptance criteria\n- The matrix row \"A Worker's own config dir (#237)\" says, for a current Claude Code, what a Worker with its own config dir loads from `~/.claude`, with the version checked\n\n_See docs/adapters/capability-matrix.md (\"A Worker's own config dir (#237)\") and docs/ARCHITECTURE.md §6._"
+    },
+    {
       "title": "Chore: fail CI when capability matrix dates are stale for active surfaces",
       "milestone": "M1 · Mini-conductor MVP",
       "labels": [
@@ -589,6 +600,17 @@
         "agent:claude"
       ],
       "body": "Gap 11 in the capability matrix. Matrix rows carry a checked date, and vendor surfaces under active development go stale quickly. A CI check should fail when a checked date for those surfaces is older than a configured number of days.\n\n### Tasks\n- [ ] Add a machine-readable checked date per surface in the matrix\n- [ ] Add a script in scripts/ that parses those dates and enforces the threshold\n- [ ] Mark which surfaces are under active development (Claude, Codex, OpenCode, Gemini, ACP)\n- [ ] Wire the check into CI next to the other `--check` scripts, and document how to refresh a row\n\n### Acceptance criteria\n- CI fails with a clear message when an active surface is older than the threshold\n- CI passes after the row is refreshed\n\n_See docs/adapters/capability-matrix.md and .github/instructions/adapters.instructions.md for context._"
+    },
+    {
+      "title": "Claude SDK adapter: choose `settingsDelivery` before moving the SDK pin past its deprecation",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "priority:p2",
+        "agent:claude"
+      ],
+      "body": "Found in the 2026-12-31 capability matrix refresh (#405). Agent SDK 0.3.358 adds `settingsDelivery` (`'argv'` by default, `'initialize'` sends the settings over stdin). While it is unset, inline `settings` or `sandbox` together with `pathToClaudeCodeExecutable` or `spawnClaudeCodeProcess` gets a `DeprecationWarning`, and the SDK says a future release defaults to `'initialize'`. The claude-sdk adapter always sets `spawnClaudeCodeProcess` and passes inline `settings` whenever it narrows the sandbox (#393), so this applies once the pin (0.3.319) moves. claude-agent-acp 0.120.1 already defaults both deliveries to `'initialize'`.\n\n### Tasks\n- [ ] On the new pin, read `sdk.d.ts` for `settingsDelivery` and record in the matrix what each value does with the settings (command line or stdin) and with `settings.env` size limits\n- [ ] Choose `'initialize'` or pin `'argv'` explicitly, say why in the code, and keep the narrowing's settings applied either way\n\n### Acceptance criteria\n- A session started by the adapter on the new pin logs no `DeprecationWarning` about `settingsDelivery` (test)\n- The live narrowing test (`sandbox-narrow.test.ts`) still passes with the chosen delivery\n\n_See docs/adapters/capability-matrix.md (section 1, \"Worker environment (#147)\" and \"Sandbox write roots under the scrub (#390)\") and docs/ARCHITECTURE.md §6._"
     },
     {
       "title": "Claude SDK adapter: keep Worker transcripts out of the user's ~/.claude and discard them",
@@ -637,6 +659,31 @@
         "agent:claude"
       ],
       "body": "The interim Worker tool policy (#200) decides every approval request a Worker sends. Some calls never become a request, though. The Claude Agent SDK, in its default permission mode, runs these without calling `canUseTool`:\n- file reads inside its working directories;\n- Bash commands it judges read-only.\n\nSource: https://code.claude.com/docs/en/agent-sdk/permissions, checked 2026-11-10, recorded in `docs/adapters/capability-matrix.md`. So a Claude Worker can still run read-only Bash (e.g. `cat`, `ls`) without Tacet seeing a request. The owner's policy refuses Bash outright.\n\nAlso from the same research (SDK 0.3.319 tools reference, checked 2026-11-10): `Glob` and `Grep` are absent by default on macOS, Linux and WSL, where Claude Code searches with Bash `find`/`grep` instead. Under #200 a Claude Worker therefore cannot search at all. The tools come back when the SDK `tools`/`allowedTools` option names them, or when Bash is removed.\n\n### Tasks\n- [ ] For unattended Claude SDK Workers, turn Bash off at the source: verify the right option against the pinned SDK types (`disallowedTools: ['Bash']`, a deny rule, or `tools` naming only the file tools). Then make sure `Glob` and `Grep` are available without a bare-name `allowedTools` entry, which would skip `canUseTool`.\n- [ ] Do the same for `acp:claude-acp` and `pty:claude`, or record why it cannot be done there.\n- [ ] Decide whether in-worktree reads that skip `canUseTool` need a `PreToolUse` hook to be recorded.\n- [ ] A test with the SDK's mock Messages API showing a read-only Bash call is refused and a `Grep` call is decided by the policy.\n\n### Acceptance criteria\n- An unattended Claude Worker cannot run any Bash command, read-only ones included.\n- `Glob` and `Grep` work inside the worktree, and are refused outside it.\n\n_See #200, #25, docs/ARCHITECTURE.md §2 and docs/adapters/capability-matrix.md §1._"
+    },
+    {
+      "title": "Claude sessions with narrowed write roots: decide on a per-session `CARGO_HOME` for cargo",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:security",
+        "priority:p2",
+        "agent:claude",
+        "needs-human"
+      ],
+      "body": "Follow-up from #399. With the narrowing on, `~/.cargo` is re-opened read-only, so a crate download into `~/.cargo/registry` fails, and Claude Code's scrub removes `CARGO_HOME` from commands (capability matrix row \"Sandbox write roots under the scrub (#390)\", item 6). #399's env file (`CLAUDE_ENV_FILE`) could set a per-session `CARGO_HOME` in the sandbox temp dir, but that would also drop the user's `~/.cargo/config.toml` (registries, mirrors, build settings), so it needs a decision.\n\n### Tasks\n- [ ] Owner decision: per-session `CARGO_HOME` (optionally with the user's `config.toml` copied in or included), another cargo setting, or leave cargo degraded\n- [ ] Verify against cargo's docs what `CARGO_HOME` carries (registry cache, git checkouts, `config.toml`, credentials) and record it in the matrix\n- [ ] Implement the decision through the env file, with a warning where the user's own value is replaced\n\n### Acceptance criteria\n- A live test as a non-root user shows a second `cargo fetch` in the same narrowed session downloading nothing (or, if left degraded, the matrix says so with the decision)\n- No cargo credentials file is copied into the session's dirs (test)\n\n_See docs/ARCHITECTURE.md §6 (\"Toolchain caches (#399)\") and docs/adapters/capability-matrix.md._"
+    },
+    {
+      "title": "Claude sessions with narrowed write roots: pnpm 10's store, Go and uv caches, and installs into read-only toolchain prefixes",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:security",
+        "priority:p2",
+        "agent:claude"
+      ],
+      "body": "Follow-up from #399, which keeps npm's cache, pnpm 12's store and metadata cache and pip's cache for the whole session. These stay degraded (capability matrix row \"Sandbox write roots under the scrub (#390)\", item 6):\n- pnpm 10 reads only `npm_config_store_dir`, which npm 11 warns of on every command, so its store lasts one command\n- Go's module and build caches and uv's cache still last one command\n- installs into a toolchain prefix the narrowing re-opens read-only (`fnm install`, `npm install -g`) fail\n\n### Tasks\n- [ ] Verify from Go's and uv's docs which variables move their caches, and add them to the env file (`TOOL_CACHE_VARS` in `packages/adapters/claude-sdk/src/narrow.ts`)\n- [ ] Decide whether pnpm 10 gets `npm_config_store_dir` despite npm 11's warning, or stays degraded, and record why\n- [ ] For a read-only toolchain prefix, say in the session's warning or the docs that installs there fail, or propose a way round that the owner accepts\n\n### Acceptance criteria\n- A live test as a non-root user shows a second `go mod download` and a second `uv pip install` in the same narrowed session downloading nothing (or the matrix says why either is left degraded)\n- The matrix lists each of these as working, degraded or not checked, with the version checked\n\n_See docs/ARCHITECTURE.md §6 (\"Toolchain caches (#399)\") and docs/adapters/capability-matrix.md._"
     },
     {
       "title": "Claude's sandbox leaves a .git placeholder skeleton in /tmp (an ancestor or write-allowed dir), and Tacet then takes /tmp for a repo",
@@ -766,6 +813,18 @@
         "agent:claude"
       ],
       "body": "The ACP adapter reports a session it ends itself (the agent crashing or exiting) only once the agent's whole process group is gone (fixed on branch `claude/macos-acp-close`; it caused the macOS CI ENOTEMPTY after #185). The Codex adapter still has the gap: when app-server exits by itself, `#onExit` reports the error and ends the events as soon as the leader has exited (`void exited.then(() => this.#onExit(session))`), while a member of its group (a shell command, an MCP server) may still run and write into the worktree. A caller that cleans up on the error can then race it. `close()` already waits for the group (#191); only the self-exit path does not.\n\n### Tasks\n- [ ] On a self-exit, SIGTERM the group, wait for it (`processGroupGone`), SIGKILL what is left, and only then report the error and end the events, as the ACP adapter does.\n- [ ] A regression test with the fake app-server's SIGTERM-ignoring child (`child-term`): after a crash, the child is gone when the error is seen. The liveness check must not count a zombie as running on macOS (`ps -o stat=`, as the ACP test does).\n\n### Acceptance criteria\n- After app-server exits by itself, no member of its process group is running when the error status is emitted, on Linux and macOS.\n\n_See packages/adapters/acp/src/adapter.ts (`#reapGroup`), packages/core/src/node/process-group.ts and #191._"
+    },
+    {
+      "title": "Codex adapter: set `approvalsReviewer` to `user` before moving the pin to 0.180 or later",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "area:security",
+        "priority:p1",
+        "agent:claude"
+      ],
+      "body": "Found in the 2026-12-31 capability matrix refresh (#405). Codex 0.180.0's release notes say \"Eligible `workspace-write` sessions now default to automatic approval review\", and the committed JSON Schema at `rust-v0.180.0` (`ThreadStartParams`, `ApprovalsReviewer`: `user`, `auto_review`, `guardian_subagent`) says \"Eligible OpenAI sessions default to `auto_review`\", where a subagent approves or denies. The Codex adapter (pinned `@openai/codex` 0.167.0, whose schema says the reviewer defaults to `user`) sets no `approvalsReviewer`. On a newer pin a Worker's approvals could then be decided by Codex's reviewer instead of reaching Tacet.\n\n### Tasks\n- [ ] Set `approvalsReviewer: 'user'` on `thread/start`, `thread/resume` and `thread/fork` (and on `turn/start` if the schema at the new pin still takes it), checked against the schema generated from the new pin\n- [ ] Make the schema test assert the field and its `user` value at the pin\n- [ ] Check whether `acp:codex-acp` (2.18.0 depends on `@openai/codex` ^0.180.0) is affected, and record it in the matrix\n\n### Acceptance criteria\n- A conformance test against the pinned binary shows a command that needs approval reaching Tacet as an approval request, with `approvalsReviewer` sent as `user`\n- The schema test fails if the pinned schema drops `approvalsReviewer` or its `user` value\n\n_See docs/adapters/capability-matrix.md (section 2, \"Tool approval\") and docs/ARCHITECTURE.md §6._"
     },
     {
       "title": "Codex fork keeps the source thread's model",
@@ -1156,6 +1215,17 @@
         "priority:p3"
       ],
       "body": "Follow-up from #254 (PR #264). **Depends on #264.**\n\nAt start, `MiniConductor.start()` runs `#removeCrashPlaceholders()`, which cleans up what crashed Claude sessions left in their checkouts before any session resumes there. A failure in that step only goes to the in-memory `MiniConductor.errors` list. `tacet run`, `tacet status` and `tacet logs` never print that list, so the failure is silent. #254 fixed the same gap for the reconcile, landed-sweep, idle-gc and unpin steps by recording `maintenance.problem` events.\n\n### Tasks\n- [ ] Report `#removeCrashPlaceholders` failures through `#problem(...)`. Either add a new `op` value (the `MaintenanceOp` open enum takes additions without a breaking change, ADR-003 §2) or use `reconcile`. Include the `workspaceId` when the failure concerns one checkout.\n- [ ] Test: a placeholder that cannot be removed is recorded once as `maintenance.problem` and shown by `tacet run` and `tacet status`.\n- [ ] Docs: ARCHITECTURE §2.4 (the list of recorded upkeep failures), and the `maintenance.*` ADR-003 addendum if a new `op` is added.\n\n### Acceptance criteria\n- A crash-placeholder cleanup failure at start is recorded once as a `maintenance.problem` and shown by `tacet run` (test).\n\n_See #254 and #264._"
+    },
+    {
+      "title": "Release a Claude session's private temp dir without blocking the Mini-conductor's event loop",
+      "milestone": "M1 · Mini-conductor MVP",
+      "labels": [
+        "type:feature",
+        "area:adapters",
+        "priority:p2",
+        "agent:either"
+      ],
+      "body": "Follow-up from #399. `releaseClaudeTmpdir` (`packages/adapters/claude-sdk/src/private-tmp.ts`) removes a session's private temp dir synchronously at close. Since #399 that dir holds the session's toolchain caches (npm, pnpm's store, pip), which after a large install can be many thousands of files, so a close can stall the Mini-conductor's event loop (other sessions' events, the control port) for as long as the removal takes.\n\n### Tasks\n- [ ] Remove the tree asynchronously, or defer it, keeping the order that matters: no removal while a command still holds a mount point in it (#391), and the `<dir>.env` and `.owner` files beside the dir go after it\n- [ ] Keep the crash sweep able to finish a removal a close started and did not end\n\n### Acceptance criteria\n- Closing a session whose temp dir holds a large tree (for example 50,000 files) does not delay a timer on the event loop by more than a few tens of milliseconds (test)\n- The existing private-tmp and sweep tests still pass\n\n_See docs/ARCHITECTURE.md §6 and #326, #391._"
     },
     {
       "title": "Remove the empty git config.lock Claude's sandbox leaves when it dies mid-command",
@@ -2043,6 +2113,30 @@
         "agent:either"
       ],
       "body": "Since #355 the cost ledger prices cache writes at the shortest cache lifetime the vendor prices: Anthropic's 5 minutes (1.25x input). A 1-hour write costs 2x input, so it is undercounted. Anthropic's usage says how many were which: `cache_creation` `{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` (`@anthropic-ai/sdk` 1.6.0 `messages.d.ts`, capability matrix \"Cache token counts\").\n\n### Tasks\n- [ ] An optional count of 1-hour cache writes on `Usage` (within `cacheWriteTokens`), filled by claude-sdk and `pty:claude` from `cache_creation`.\n- [ ] A 1-hour write rate on `ModelPrice` (Anthropic rows: the matrix's second cache-write figure) used by `costOf`.\n- [ ] Check whether OpenAI's 12-hour writes can be told apart in Codex's usage; record it either way.\n\n### Acceptance criteria\n- A call with 1-hour cache writes is priced at the 1-hour rate (test).\n- Usage without the split is priced as now (test).\n\n_See docs/ARCHITECTURE.md §4 (Budgets), docs/adapters/capability-matrix.md and #355._\n"
+    },
+    {
+      "title": "Price Codex's current default model (`gpt-6.2-sol`, `gpt-6.3-astra`) in the cost ledger",
+      "milestone": "M3 · Context handoff & cost tiering",
+      "labels": [
+        "type:docs",
+        "area:cost",
+        "priority:p2",
+        "agent:claude",
+        "needs-human"
+      ],
+      "body": "Follow-up from #357 and the 2026-12-31 capability matrix refresh (#405). Codex's bundled `models-manager/models.json` default is `gpt-6.2-sol` at `rust-v0.176.0` and `rust-v0.177.0` and `gpt-6.3-astra` from `rust-v0.178.0` (capability matrix section 0). No row of the matrix's price table prices either, because `developers.openai.com` was refused by this environment's proxy on 2026-12-10 and 2026-12-31.\n\n`codex-app-server` runs its pinned 0.167.0 and its tier must name a model, so it is not affected yet. A route that runs the user's own Codex with no model (a PTY preset running `codex`, or `acp:codex-acp`, whose 2.18.0 depends on `@openai/codex` ^0.180.0) runs that default today, unpriced.\n\n### Tasks\n- [ ] A human or an allowed session reads OpenAI's pricing page (`developers.openai.com/api/docs/pricing.md`) for both models, and the long-context tier, and records them in the matrix with the date\n- [ ] Add both to `BUILTIN_PRICES` (`packages/core/src/cost/pricing.ts`) with a test, and re-date the OpenAI rows that were re-read\n\n### Acceptance criteria\n- The matrix's price table has a row for each model, with its source and Checked date\n- `priceFor` returns each model's price (test)\n\nNeeds-human: the host has to be allowed in the environment, or the page pasted.\n\n_See docs/adapters/capability-matrix.md (\"Model API prices (#35)\", \"Codex default model\")._"
+    },
+    {
+      "title": "Price and gauge Claude Opus 5.6 and Sonnet 5.6 (`claude-opus-5-6`, `claude-sonnet-5-6`)",
+      "milestone": "M3 · Context handoff & cost tiering",
+      "labels": [
+        "type:feature",
+        "area:cost",
+        "area:adapters",
+        "priority:p1",
+        "agent:either"
+      ],
+      "body": "Found in the 2026-12-31 capability matrix refresh (#405). Claude Code 2.1.354 added Opus 5.6 and Sonnet 5.6 and made them its default Opus and Sonnet on most account types (model-config page). Neither id is in the cost ledger's built-in prices (`BUILTIN_PRICES` in `packages/core/src/cost/pricing.ts`, looked up by `priceFor`) or in the PTY adapter's context windows (`WINDOWS` in `packages/adapters/pty/src/transcript.ts`).\n\nThis already reaches Workers, with no pin moved: `pty:claude` runs the user's own `claude` from `PATH` (default command `['claude']`, not overridden in `packages/mini/src/workers/build.ts`) and passes `--model` only when one is picked. So on Claude Code 2.1.354 or later a `pty:claude` Worker with no model runs one of these models, its usage has no price (and counts as unpriced under a cap), and it gets no context gauge. The prices and windows are recorded in the capability matrix (\"Model API prices (#35)\": $4 / $20 and $2 / $10, cache read 0.05x, cache writes 1.25x and 2x; \"Model context windows (#255)\": 1M / 128K each), checked 2026-12-31.\n\n### Tasks\n- [ ] Add `claude-opus-5-6` and `claude-sonnet-5-6` to `BUILTIN_PRICES` with the matrix's rates, and move `BUILTIN_PRICES_CHECKED`\n- [ ] Add both to `WINDOWS` (1M each)\n- [ ] Check the other routes that can run a current Claude Code with no model (`acp:claude-acp` through the user's own `claude-agent-acp`) and record what they report\n\n### Acceptance criteria\n- `priceFor('claude-opus-5-6', BUILTIN_PRICES)` and `priceFor('claude-sonnet-5-6', BUILTIN_PRICES)` return the matrix's rates (test)\n- `contextWindow('claude-opus-5-6', undefined, {})` and the same for `claude-sonnet-5-6` return 1,000,000, and 200,000 with `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` (test)\n- The PTY conformance context probe passes for a transcript that names either model\n\n_See docs/adapters/capability-matrix.md (\"Model API prices (#35)\", \"Model context windows (#255)\") and docs/ARCHITECTURE.md §4._"
     },
     {
       "title": "Threshold handoff for Workers without an MCP client",
