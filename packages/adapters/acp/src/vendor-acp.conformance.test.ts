@@ -68,6 +68,8 @@ describe('turnRequest', () => {
 
 /** What the mock Messages API records of a request, as the turn matcher reads it. */
 type Req206 = { text?: string; tools?: string[] };
+/** And the model it asked for (#418). */
+type Req418 = Req206 & { model?: string };
 
 interface Case {
   name: string;
@@ -249,6 +251,30 @@ for (const c of CASES) {
           (n) => !n.startsWith('mcp__') && n !== 'DeferredToolPlaceholder',
         );
         expect(builtins.sort()).toEqual([...CLAUDE_ACP_WORKER_OPTIONS.tools].sort());
+      },
+    );
+
+    it.runIf(c.name === 'claude-agent-acp')(
+      'names the model Claude Code ran on the usage of a session started with no model (#418)',
+      { timeout: 120_000 },
+      async () => {
+        const cwd = join(root, 'wt-418');
+        mkdirSync(cwd, { recursive: true });
+        const h = await adapter.start({ cwd });
+        const tap = new EventTap(adapter.events(h));
+        await adapter.send(h, { text: 'SAY model418' });
+        await tap.waitFor((e) => e.t === 'status' && e.state === 'idle', 60_000, 1);
+        await adapter.close(h);
+        // The model Claude Code chose itself: Tacet passed none.
+        const ran = turnRequest(api.requests as unknown as Req418[], 'SAY model418')?.model;
+        expect(ran).toMatch(/^claude-/);
+        const usage = tap.events.filter((e) => e.t === 'usage');
+        expect(usage.length).toBeGreaterThan(0);
+        for (const u of usage) expect(u).toMatchObject({ model: ran });
+        // The turn's token counts, from the prompt response, name it too.
+        expect(usage.find((u) => u.t === 'usage' && u.inputTokens > 0)).toMatchObject({
+          model: ran,
+        });
       },
     );
 
