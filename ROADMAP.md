@@ -76,6 +76,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **Codex fork keeps the source thread's model** — `feature` `P2` `claude`
 - [ ] **Codex in a PTY: a prompt ending in @token is not submitted; check pasted image paths** — `feature` `P2` `claude`
 - [ ] **Codex isolation test: commit probe times out at 10s on macOS when git's first run is slow** — `chore` `P3` `either`
+- [ ] **Concurrent sandboxed Claude test sessions fail each other's Bash commands through mount points in the shared temp dir (CI flakes)** — `P2` `claude`
 - [ ] **Core: modelSwitch 'none' for adapters that cannot choose a model** — `feature` `P2` `claude + human`
 - [ ] **Declare resume and fork for claude-acp and codex-acp after a live check** — `feature` `P2` `claude`
 - [ ] **Delete a task's pinned-target ref once its result lands** — `feature` `P2` `claude`
@@ -100,6 +101,7 @@ One repo, one mini-conductor, real workers via adapters, worktrees, verification
 - [ ] **PTY adapters: don't leave a CLI's detached background processes running** — `feature` `P2` `claude`
 - [ ] **PTY presets: use resume_flag and process_name, or drop them** — `feature` `P2` `either`
 - [ ] **PTY tests time out under full-suite load, and fail locally without node-gyp** — `chore` `P1` `claude`
+- [ ] **Parallel Workers: Claude Code's Linux sandbox can fail one Worker's Bash command when another removes a mount point in a parent dir they share** — `P1` `claude + human`
 - [ ] **Pin a task's target branch so its sub-tasks never start from different branches** — `feature` `P2` `claude`
 - [ ] **Prune per-Worker progress state when a Worker token is revoked** — `chore` `P2` `either`
 - [ ] **PtyCliAdapter: @path expansion in Gemini, Codex and claude presets** — `feature` `P1` `claude`
@@ -180,11 +182,13 @@ Global conductor, multi-repo registry, decision inbox, summary packets.
 Token-budget-driven fresh-session handoffs, model tiers, escalation ladder, cost ledger.
 
 - [ ] **Epic: Context handoff and cost tiering** — `epic` `P0` `human`
+- [ ] **ACP adapter: name the model of claude-agent-acp's usage from `_meta["_claude/model"]`** — `feature` `P1` `either`
 - [ ] **Automatic handoff: thresholds, packet generation, validation, reseed** — `feature` `P0` `claude`
 - [ ] **Cache rates in the user's `pricing:` config** — `feature` `P3` `either`
 - [ ] **Conductor & mini-conductor self-handoff** — `feature` `P1` `either`
 - [ ] **Context usage tracking per session** — `feature` `P0` `either`
 - [ ] **Cost ledger + budgets (per task/repo/day)** — `feature` `P1` `copilot`
+- [ ] **Cost ledger: price Bedrock and Vertex model ids as the PTY context gauge reads them** — `feature` `P2` `claude`
 - [ ] **Dated and "billed as" prices in the cost ledger's price table** — `feature` `P2` `either`
 - [ ] **Escalation ladder: retry with stronger model before asking a human** — `feature` `P1` `either`
 - [ ] **Gemini API prices for the cost ledger (and the Codex default model)** — `docs` `P2` `claude + human`
@@ -200,6 +204,7 @@ Token-budget-driven fresh-session handoffs, model tiers, escalation ladder, cost
 - [ ] **Threshold handoff for Workers without an MCP client** — `feature` `claude`
 - [ ] **Usage events: split out cache reads and writes, so the cost ledger can price them** — `feature` `P2` `claude`
 - [ ] **Use the cost ledger's headroom in the escalation gate and the session profile** — `feature` `P2` `claude`
+- [ ] **claude-acp: declare the USD cost claude-agent-acp already reports, and count each turn's cost once** — `feature` `P1` `claude`
 
 ## M4 · Visual & terminal UI
 
