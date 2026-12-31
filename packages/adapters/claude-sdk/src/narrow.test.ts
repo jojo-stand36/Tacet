@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -37,6 +38,14 @@ const linux = process.platform === 'linux';
 const unreadable = vi.hoisted(() => new Set<string>());
 /** Paths with this suffix that `writeFileSync` refuses, as on a full disk (#399). */
 const unwritable = vi.hoisted(() => ({ suffix: undefined as string | undefined }));
+/**
+ * Paths with this suffix that something else makes just before `writeFileSync` does: a file, or a
+ * symlink to `link` (#399). The real write then refuses it as there.
+ */
+const planted = vi.hoisted(() => ({
+  suffix: undefined as string | undefined,
+  link: undefined as string | undefined,
+}));
 vi.mock('node:fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs')>();
   const writeFileSync = ((p: Parameters<typeof fs.writeFileSync>[0], ...rest: unknown[]) => {
@@ -44,6 +53,11 @@ vi.mock('node:fs', async (importOriginal) => {
       throw Object.assign(new Error(`ENOSPC: no space left on device, open '${p}'`), {
         code: 'ENOSPC',
       });
+    }
+    if (planted.suffix !== undefined && String(p).endsWith(planted.suffix)) {
+      planted.suffix = undefined;
+      if (planted.link !== undefined) fs.symlinkSync(planted.link, String(p));
+      else fs.writeFileSync(String(p), 'planted\n');
     }
     // biome-ignore lint/suspicious/noExplicitAny: passes writeFileSync's overloads through as is.
     return (fs.writeFileSync as any)(p, ...rest);
@@ -74,6 +88,8 @@ beforeEach(() => {
 afterEach(() => {
   unreadable.clear();
   unwritable.suffix = undefined;
+  planted.suffix = undefined;
+  planted.link = undefined;
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -860,6 +876,32 @@ describe.runIf(linux)('sessionSandbox', () => {
     } finally {
       for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
     }
+  });
+
+  it.each([
+    ['a file', false],
+    ['a symlink', true],
+  ])("leaves %s already at the env file's path in place, and says so (#399)", (_, link) => {
+    // What a symlink there points at: never written through it.
+    const target = join(root, 'target');
+    writeFileSync(target, 'target\n');
+    planted.suffix = CLAUDE_TMP_ENV;
+    if (link) planted.link = target;
+    const s = sessionSandbox({ bash: true, cwd, home, env: {}, root, roots: away() });
+    try {
+      const file = `${s.sandboxTmpDir}${CLAUDE_TMP_ENV}`;
+      expect(s.env.CLAUDE_ENV_FILE).toBeUndefined();
+      expect(s.settings?.sandbox.filesystem.denyWrite).not.toContain(file);
+      // Left as it was: not removed, not written through.
+      expect(lstatSync(file).isSymbolicLink()).toBe(link);
+      expect(readFileSync(file, 'utf8')).toBe(link ? 'target\n' : 'planted\n');
+      expect(s.warnings).toEqual([
+        `this session's sandboxed commands keep no toolchain caches (npm, pnpm, pip) from one command to the next, and pnpm 12.8.2+ can't install: can't write ${file}: EEXIST: file already exists, open '${file}' (#399)`,
+      ]);
+    } finally {
+      for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
+    }
+    expect(readFileSync(target, 'utf8')).toBe('target\n');
   });
 
   it('releases both dirs when it fails after making them', () => {

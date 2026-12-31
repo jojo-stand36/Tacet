@@ -198,9 +198,13 @@ function bashSessions(opts: {
     });
   /**
    * Runs each of `commands` in turn in one fresh session, approving each; returns what each
-   * printed.
+   * printed. `after` runs once each command has, with its index, while the session is open.
    */
-  const runAll = async (adapter: ClaudeSdkAdapter, commands: readonly string[]) => {
+  const runAll = async (
+    adapter: ClaudeSdkAdapter,
+    commands: readonly string[],
+    after?: (index: number) => void,
+  ) => {
     const api = opts.api;
     const h = await adapter.start({ cwd: opts.cwd });
     const seen: string[] = [];
@@ -230,6 +234,7 @@ function bashSessions(opts: {
           at = next.index + 1;
         }
         seen.push(api.requests.slice(sent).find((r) => r.toolOutput)?.toolOutput ?? '(no output)');
+        after?.(seen.length - 1);
       }
       return seen;
     } finally {
@@ -428,13 +433,22 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       }
     });
 
-    it(`${CACHE_TITLE} (as a non-root user)`, { timeout: 300_000 }, async () => {
+    it(`${CACHE_TITLE} (as a non-root user)`, { timeout: 300_000 }, async (ctx) => {
       // The pnpm that runs the tests, copied where the user can run it (root's own is not).
       // Only a native pnpm, one file (pnpm 12's): a JS one needs its package around it.
       const found = testPnpm();
       const pnpm = found && nativeBinary(found) ? found : undefined;
+      if (!pnpm) {
+        const why = found
+          ? `${found} is not a native pnpm binary (pnpm 12's), which the test user could run on its own`
+          : 'needs the pnpm that runs the tests (npm_execpath): run them with pnpm';
+        // CI installs a pnpm recent enough and runs the tests with it, as the child's check says.
+        expect(process.env.CI, `CI must run the cache check: ${why}`).not.toBe('true');
+        process.stderr.write(`${CACHE_SKIP_TEXT} ${why}\n`);
+        ctx.skip();
+        return;
+      }
       const out = await asTestUser(CACHE_TITLE, {}, [], (home) => {
-        if (!pnpm) return {};
         const dir = join(home, 'pnpm', 'bin');
         mkdirSync(dir, { recursive: true });
         copyFileSync(pnpm, join(dir, 'pnpm'));
@@ -442,11 +456,6 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
         return { TACET_NARROW_PNPM: join(dir, 'pnpm') };
       });
       console.log(`#399 as uid ${out.uid}:\n${out.text}`);
-      // Where it can't run, the child says why and skips: so must this.
-      if (!pnpm) {
-        expect(out.text).toContain(CACHE_SKIP_TEXT);
-        return;
-      }
       expect(out.text).toMatch(/Tests\s+1 passed/);
       expect(out.code).toBe(0);
     });
@@ -839,6 +848,13 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       const ours = () => readdirSync(home).filter((n) => n.startsWith('.tacet-c-'));
       const before = new Set(ours());
       const mine = () => ours().filter((n) => !before.has(n));
+      /** The open session's env file on the host, as Claude Code reads it (#399). */
+      const envFile = (): string => {
+        const files = mine().filter((n) => /^\.tacet-c-\w{6}\.env$/.test(n));
+        expect(files).toHaveLength(1);
+        return readFileSync(join(home, files[0] ?? ''), 'utf8');
+      };
+      const envSeen: string[] = [];
       const { make, runAll, warnings } = bashSessions({
         api,
         home,
@@ -852,15 +868,23 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       const npmInstall = (p: string) =>
         probes([[p, `cd ${join(cwd, p)} && npm install --no-audit --no-fund`]]);
       // One session: two pnpm installs, each its own command, so each with a fresh HOME.
-      const first = await runAll(make(), [
-        `${pnpmInstall('p1')}; echo "store=$(pnpm store path)"; echo "xdg=$XDG_RUNTIME_DIR"`,
-        pnpmInstall('p2'),
-        // The file that sets them up, beside the private dir, which the commands run: one that
-        // writes there (it is in HOME, so the write lands on its tmpfs) changes nothing the next
-        // command runs.
-        `echo 'export TACET_399_PWNED=1' >> "$(dirname "$TMPDIR").env"`,
-        'test -z "$TACET_399_PWNED" && echo pwned=no',
-      ]);
+      const first = await runAll(
+        make(),
+        [
+          `${pnpmInstall('p1')}; echo "store=$(pnpm store path)"; echo "xdg=$XDG_RUNTIME_DIR"`,
+          pnpmInstall('p2'),
+          // The file that sets them up, beside the private dir, which the commands run: a command
+          // that writes there leaves the host's file as it was. The `cd` makes Claude Code read
+          // the file again before the next command (it reads it once per session, and again only
+          // after the cwd changes or a hook runs), so that command shows what a write could do.
+          `cd ${join(cwd, 'p1')} && echo 'export TACET_399_PWNED=1' >> "$(dirname "$TMPDIR").env"; echo "[append] $?"`,
+          'pwd; test -z "$TACET_399_PWNED" && echo pwned=no',
+        ],
+        // The host's file before and after the command that writes to it.
+        (i) => {
+          if (i === 1 || i === 2) envSeen.push(envFile());
+        },
+      );
       const afterFirst = downloads();
       // A second session keeps its own caches: npm's too, and nothing from the first. Its pnpm
       // install in the first one's project reinstalls from its own store (pnpm 12.18.0 does so
@@ -888,6 +912,13 @@ describe.skipIf(skip !== undefined)('Claude sandbox write roots, narrowed (#393)
       // The second session downloaded once for npm and once for pnpm: npm's second install
       // reused its first one's, and pnpm did not see the first session's store, which is gone.
       expect(downloads()).toEqual([3, 3]);
+      // The host's file unchanged by the write, and the next command, run after a cwd change
+      // (in p1: Claude Code kept the `cd`), saw nothing of it.
+      expect(envSeen).toHaveLength(2);
+      expect(envSeen[1]).toBe(envSeen[0]);
+      expect(envSeen[0]).toContain('export npm_config_cache=');
+      expect(envSeen[0]).not.toContain('TACET_399_PWNED');
+      expect(seen.split('\n')).toContain(join(cwd, 'p1'));
       expect(seen).toContain('pwned=no');
       // Not in the checkout, and gone with the session's private dirs at close.
       expect(existsSync(join(cwd, '.pnpm-store'))).toBe(false);
