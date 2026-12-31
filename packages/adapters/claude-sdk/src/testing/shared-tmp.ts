@@ -25,6 +25,8 @@
  * there; and sessions that run at once under a dir of their own below the temp dir (Workers in
  * sibling worktrees of one test) still race in that dir (#425).
  */
+
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   lstatSync,
@@ -94,16 +96,17 @@ export interface HoldOptions {
   platform?: NodeJS.Platform;
   /** The holders dir: by default `.tacet-held-entries-<uid>` in the first of the dirs. */
   holders?: string;
-  /** This run's process id, and its start time (`/proc/<pid>/stat`), so a reused pid is told apart. */
+  /** This run's process id and start time (`/proc/<pid>/stat`), so a reused pid is told apart. */
   pid?: number;
   start?: string;
   /** Whether the run that left a record is still alive. */
   alive?: (pid: number, start: string) => boolean;
 }
 
-/** A run's record in the holders dir. */
+/** A run's record in the holders dir, `<pid>-<id>.json`: one per hold, so no two runs share one. */
 interface HolderRecord {
   pid: number;
+  /** Empty where it is not known (or in a record of the first cut of this helper). */
   start: string;
   holding: boolean;
   created: string[];
@@ -132,15 +135,14 @@ export function holdAncestorEntries(dirs: readonly string[], opts: HoldOptions =
     // There already, or not to be made: checked next.
   }
   if (!ownDir(holders, uid)) return nothing;
-  // A record under this pid is a dead run's (the pid was reused): what it made is kept on.
-  const carried = readRecords(holders).find((r) => r.pid === pid)?.created ?? [];
+  const own = `${pid}-${randomBytes(6).toString('hex')}.json`;
   const created: string[] = [];
   const record = (holding: boolean, about?: string) =>
-    writeRecord(holders, {
+    writeRecord(holders, own, {
       pid,
       start,
       holding,
-      created: [...carried, ...created, ...(about === undefined ? [] : [about])],
+      created: [...created, ...(about === undefined ? [] : [about])],
     });
   for (const dir of dirs) {
     if (!realDir(dir)) continue;
@@ -170,8 +172,9 @@ export function holdAncestorEntries(dirs: readonly string[], opts: HoldOptions =
       // that looks last removes the entries.
       record(false);
       const records = readRecords(holders);
-      if (records.some((r) => r.pid !== pid && r.holding && alive(r.pid, r.start))) return [];
-      const made = new Set(records.flatMap((r) => r.created));
+      if (records.some((r) => r.file !== own && r.holding && alive(r.pid, r.start))) return [];
+      // Only as this helper makes them (an empty 0444 file, an empty dir), behind no link.
+      const made = new Set(records.flatMap((r) => r.created).filter((p) => asMade(p)));
       const removed = dirs.flatMap((dir) => {
         // Only the listed names, only in these dirs, children before their parents.
         const names = ANCESTOR_PLACEHOLDERS.filter((p) => made.has(join(dir, p)));
@@ -187,11 +190,13 @@ export function holdAncestorEntries(dirs: readonly string[], opts: HoldOptions =
           (p) => realDir(p) && listQuietly(p).every((c) => files.includes(join(p, c))),
         ),
       ];
-      for (const n of listQuietly(holders)) {
-        if (/^\d+\.json(\.tmp)?$/.test(n)) unlinkQuietly(join(holders, n));
+      // The records read, and no other: a run that started meanwhile keeps its own.
+      for (const r of records) {
+        unlinkQuietly(join(holders, r.file));
+        unlinkQuietly(join(holders, `${r.file}.tmp`));
       }
       if (kept.length > 0) {
-        writeRecord(holders, { pid, start, holding: false, created: kept });
+        writeRecord(holders, own, { pid, start, holding: false, created: kept });
         return removed;
       }
       try {
@@ -204,8 +209,8 @@ export function holdAncestorEntries(dirs: readonly string[], opts: HoldOptions =
   };
 }
 
-function writeRecord(holders: string, r: HolderRecord): void {
-  const to = join(holders, `${r.pid}.json`);
+function writeRecord(holders: string, file: string, r: HolderRecord): void {
+  const to = join(holders, file);
   try {
     writeFileSync(`${to}.tmp`, JSON.stringify(r), { mode: 0o600 });
     renameSync(`${to}.tmp`, to);
@@ -214,21 +219,21 @@ function writeRecord(holders: string, r: HolderRecord): void {
   }
 }
 
-function readRecords(holders: string): HolderRecord[] {
-  const out: HolderRecord[] = [];
-  for (const n of listQuietly(holders)) {
-    if (!/^\d+\.json$/.test(n)) continue;
+function readRecords(holders: string): (HolderRecord & { file: string })[] {
+  const out: (HolderRecord & { file: string })[] = [];
+  for (const file of listQuietly(holders)) {
+    if (!/^\d+(-[0-9a-f]+)?\.json$/.test(file)) continue;
     try {
-      const r = JSON.parse(readFileSync(join(holders, n), 'utf8')) as Partial<HolderRecord>;
+      const r = JSON.parse(readFileSync(join(holders, file), 'utf8')) as Partial<HolderRecord>;
       if (
         typeof r.pid === 'number' &&
-        `${r.pid}.json` === n &&
-        typeof r.start === 'string' &&
+        (file === `${r.pid}.json` || file.startsWith(`${r.pid}-`)) &&
         typeof r.holding === 'boolean' &&
         Array.isArray(r.created) &&
         r.created.every((p) => typeof p === 'string')
       ) {
-        out.push({ pid: r.pid, start: r.start, holding: r.holding, created: r.created });
+        const start = typeof r.start === 'string' ? r.start : '';
+        out.push({ file, pid: r.pid, start, holding: r.holding, created: r.created });
       }
     } catch {
       // Being written, or not a record.
@@ -247,10 +252,19 @@ function startOf(pid: number): string | undefined {
   }
 }
 
-/** The run is alive: its pid runs, and, where its start time is known, started then. */
+/**
+ * The run is alive: its pid runs, and, where both start times can be read, started then. Without
+ * `/proc`, by `kill(pid, 0)` alone (a pid another user's process has counts as alive).
+ */
 function isAlive(pid: number, start: string): boolean {
   const now = startOf(pid);
-  return now !== undefined && (start === '' || now === start);
+  if (now !== undefined) return start === '' || now === start;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 function listQuietly(dir: string): string[] {
@@ -273,6 +287,21 @@ function emptyFile(p: string): boolean {
   try {
     const st = lstatSync(p);
     return st.isFile() && st.size === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * An entry as this helper makes it, with a real directory above it: an empty 0444 file, or a
+ * directory. Anything else under a listed name (one another tool made after a run named it and
+ * died) is left alone.
+ */
+function asMade(p: string): boolean {
+  if (!realDir(dirname(p))) return false;
+  try {
+    const st = lstatSync(p);
+    return st.isDirectory() || (st.isFile() && st.size === 0 && (st.mode & 0o777) === 0o444);
   } catch {
     return false;
   }
