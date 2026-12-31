@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { gitDirs, type SandboxResidue } from './placeholders.js';
@@ -436,6 +436,61 @@ function isPlain(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+/**
+ * Where a narrowed session's sandboxed commands keep toolchain caches, in the sandbox's temp dir
+ * (#399): `<CLAUDE_CODE_TMPDIR>/claude-<uid>/tool-caches`. The read block puts HOME on a fresh
+ * tmpfs for each command, so `~/.npm`, `~/.cache/pip` and pnpm's store under `~/.local/share`
+ * start empty every time and an install downloads everything again (#393). The sandbox's temp
+ * dir is one of the session's own private dirs (#326), a write root the block re-opens, kept for
+ * the whole session and removed with the dir at close (or by the sweep after a crash, #391): so a
+ * second install in the session reuses the first one's downloads, and no cache is shared with
+ * another session, another repo or the user's own unsandboxed runs.
+ */
+export const TOOL_CACHES = 'tool-caches';
+
+/**
+ * Each variable that points a tool's cache into `TOOL_CACHES`, and its dir there (#399): npm's
+ * `cache` (`npm_config_cache`, npm 11), pnpm 11+'s `storeDir` and `cacheDir` (pnpm reads only
+ * `pnpm_config_*`, checked on 12.18.0; pnpm 10 reads `npm_config_store_dir` instead, which npm 11
+ * warns of on every command, so it is not set) and pip's `--cache-dir` (`PIP_CACHE_DIR`).
+ * Not `XDG_CACHE_HOME`: Claude Code 2.1.319's scrub removes it (and `CARGO_HOME`, the other
+ * `XDG_*_HOME` dirs and `XDG_RUNTIME_DIR`) from its commands' environment, seen live.
+ */
+export const TOOL_CACHE_VARS: readonly (readonly [name: string, dir: string])[] = [
+  ['npm_config_cache', 'npm'],
+  ['pnpm_config_store_dir', 'pnpm-store'],
+  ['pnpm_config_cache_dir', 'pnpm-cache'],
+  ['PIP_CACHE_DIR', 'pip'],
+];
+
+/** The file, in the session's private dir, that `CLAUDE_ENV_FILE` names (#399). */
+export const TOOL_ENV_FILE = 'tool-env.sh';
+
+/**
+ * What a narrowed session's sandboxed commands get through `CLAUDE_ENV_FILE`, which Claude Code
+ * reads and runs before each Bash command in the command's own shell (#399): `sandboxTmp`, the
+ * sandbox's temp dir (`<CLAUDE_CODE_TMPDIR>/claude-<uid>`, 0700, the user's), as
+ * `XDG_RUNTIME_DIR`, and each cache dir of `TOOL_CACHE_VARS` in it. `XDG_RUNTIME_DIR` because pnpm
+ * 12.8.2+ keeps its per-user locks there, else in `/tmp`, which the narrowing makes read-only:
+ * every `pnpm install` failed live (`ERR_PNPM_STORE_DIR_OPEN_OPERATION_LOCK`, "Read-only file
+ * system"), and the scrub removes the user's own `XDG_RUNTIME_DIR` from commands, so they have
+ * none otherwise. Through the file, not the session's environment, because the scrub removes
+ * `XDG_RUNTIME_DIR` from that, and so that none of these reaches Claude Code itself, its hooks
+ * or its MCP servers.
+ */
+export function toolEnv(sandboxTmp: string): Record<string, string> {
+  const env: Record<string, string> = { XDG_RUNTIME_DIR: sandboxTmp };
+  for (const [name, dir] of TOOL_CACHE_VARS) env[name] = join(sandboxTmp, TOOL_CACHES, dir);
+  return env;
+}
+
+/** A shell script that exports `vars`, each value single-quoted (for `CLAUDE_ENV_FILE`). */
+export function exportScript(vars: Readonly<Record<string, string>>): string {
+  const quote = (v: string) => `'${v.replaceAll("'", `'\\''`)}'`;
+  const lines = Object.entries(vars).map(([k, v]) => `export ${k}=${quote(v)}`);
+  return `# Tacet: this session's toolchain caches, for its sandboxed commands (#399).\n${lines.join('\n')}\n`;
+}
+
 /** A sandboxed session's private temp dirs, and its narrowing when it may run Bash (#326, #393). */
 export interface SessionSandbox {
   /** Its private temp dir (`TMPDIR`), in the temp dir; none when none could be made (warned). */
@@ -445,7 +500,11 @@ export interface SessionSandbox {
    * only, which holds the sandbox's temp dir (`<dir>/claude-<uid>`) that its commands write.
    */
   sandboxTmpDir?: string;
-  /** `TMPDIR` and `CLAUDE_CODE_TMPDIR` for the session, from the dirs above. */
+  /**
+   * `TMPDIR` and `CLAUDE_CODE_TMPDIR` for the session, from the dirs above; for a narrowed session,
+   * also `CLAUDE_ENV_FILE`, naming the file that gives its sandboxed commands their toolchain
+   * caches (`toolEnv`, #399).
+   */
   env: Record<string, string>;
   /** Claude Code settings that narrow its write roots: only for a session that may run Bash. */
   settings?: NarrowedSandbox['settings'];
@@ -470,7 +529,10 @@ export interface SessionSandbox {
  * the dir is made in HOME there too and the temp root is denied. `env` is the session's
  * environment so far (`PATH`, `TMPDIR`). The first dir made carries `residue` in its owner record,
  * for the crash sweep (#391). `roots` and `homeRoot` are for tests (default `SCRUB_WRITE_ROOTS` and
- * `/home`). If anything throws after a dir is made, the dirs are released first.
+ * `/home`). A narrowed session also gets its toolchain caches in the sandbox's temp dir, through
+ * a file in its private dir that `CLAUDE_ENV_FILE` names and its commands may not write
+ * (`toolEnv`, #399); with a caller's own `CLAUDE_ENV_FILE`, or no private dir, none, with a
+ * warning. If anything throws after a dir is made, the dirs are released first.
  */
 export function sessionSandbox(opts: {
   bash: boolean;
@@ -560,6 +622,31 @@ export function sessionSandbox(opts: {
       warnings.push(
         `${d.path} (a toolchain dir from PATH) is not re-opened for this session's sandboxed commands: it holds ${d.holds}, which a read-only re-open would make read-only (#393)`,
       );
+    }
+    // Toolchain caches that last the session, in the sandbox's temp dir (#399).
+    if (claudeDir === undefined) {
+      warnings.push(
+        "this session's sandboxed commands keep no toolchain caches (npm, pnpm, pip) from one command to the next: it has no private temp dir to keep them in (#399)",
+      );
+    } else if (opts.env.CLAUDE_ENV_FILE) {
+      warnings.push(
+        "this session's sandboxed commands keep no toolchain caches (npm, pnpm, pip) from one command to the next, and pnpm 12.8.2+ can't install: CLAUDE_ENV_FILE is already set, and Tacet gives them their cache dirs through it (#399)",
+      );
+    } else {
+      const vars = toolEnv(join(claudeDir, `claude-${process.getuid?.() ?? 0}`));
+      for (const [name] of TOOL_CACHE_VARS) {
+        const was = opts.env[name];
+        if (was !== undefined && was !== vars[name]) {
+          warnings.push(
+            `this session's sandboxed commands get ${name} set to a cache dir of the session's own, not the one in its environment, which the narrowing hides or makes read-only (#399)`,
+          );
+        }
+      }
+      const file = join(claudeDir, TOOL_ENV_FILE);
+      writeFileSync(file, exportScript(vars), { mode: 0o600, flag: 'wx' });
+      env.CLAUDE_ENV_FILE = file;
+      // Read-only to the commands, which run it: its dir is writable where the temp root is (#399).
+      narrowed.settings.sandbox.filesystem.denyWrite.push(file);
     }
     return { ...out, settings: narrowed.settings };
   } catch (err) {

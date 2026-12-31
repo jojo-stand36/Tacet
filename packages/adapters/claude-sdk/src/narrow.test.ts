@@ -5,8 +5,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,6 +18,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ENTRY_DENY_MAX,
+  exportScript,
   gitDirs,
   HOME_ROOT,
   homeDenies,
@@ -23,7 +26,9 @@ import {
   narrowedSandbox,
   SCRUB_WRITE_ROOTS,
   sessionSandbox,
+  TOOL_ENV_FILE,
   toolchainReads,
+  toolEnv,
 } from './narrow.js';
 import { CLAUDE_TMP_BUDGET, releaseClaudeTmpdir } from './private-tmp.js';
 
@@ -564,6 +569,29 @@ describe.runIf(linux)('homeDenies (#398)', () => {
   });
 });
 
+describe('toolEnv', () => {
+  it('points each cache, and XDG_RUNTIME_DIR, into the sandbox temp dir (#399)', () => {
+    expect(toolEnv('/h/.tacet-c-abcdef/claude-1000')).toEqual({
+      XDG_RUNTIME_DIR: '/h/.tacet-c-abcdef/claude-1000',
+      npm_config_cache: '/h/.tacet-c-abcdef/claude-1000/tool-caches/npm',
+      pnpm_config_store_dir: '/h/.tacet-c-abcdef/claude-1000/tool-caches/pnpm-store',
+      pnpm_config_cache_dir: '/h/.tacet-c-abcdef/claude-1000/tool-caches/pnpm-cache',
+      PIP_CACHE_DIR: '/h/.tacet-c-abcdef/claude-1000/tool-caches/pip',
+    });
+  });
+
+  it('exports each value single-quoted, quotes in it included', () => {
+    const script = exportScript({ A: "/h/it's $HOME `x`", B: '/b' });
+    expect(script.split('\n').slice(1)).toEqual([
+      "export A='/h/it'\\''s $HOME `x`'",
+      "export B='/b'",
+      '',
+    ]);
+    const out = execFileSync('sh', ['-c', `${script}printf '%s|%s' "$A" "$B"`]).toString();
+    expect(out).toBe("/h/it's $HOME `x`|/b");
+  });
+});
+
 describe('mergeSettings', () => {
   it('merges permissions and sandbox deep, the narrowing winning and lists joined', () => {
     const base = {
@@ -600,8 +628,19 @@ describe.runIf(linux)('sessionSandbox', () => {
     try {
       expect(s.tmpDir).toMatch(new RegExp(`^${root}/tacet-c-\\w{6}$`));
       expect(s.sandboxTmpDir).toMatch(new RegExp(`^${home}/\\.tacet-c-\\w{6}$`));
-      expect(s.env).toEqual({ TMPDIR: s.tmpDir, CLAUDE_CODE_TMPDIR: s.sandboxTmpDir });
+      const file = join(s.sandboxTmpDir ?? '', TOOL_ENV_FILE);
+      expect(s.env).toEqual({
+        TMPDIR: s.tmpDir,
+        CLAUDE_CODE_TMPDIR: s.sandboxTmpDir,
+        CLAUDE_ENV_FILE: file,
+      });
       expect(s.settings?.permissions.blockReadsOutsideWorkingDirectories).toBe(true);
+      // The toolchain caches in the sandbox's temp dir, for the commands alone (#399).
+      const sandboxTmp = join(s.sandboxTmpDir ?? '', `claude-${process.getuid?.() ?? 0}`);
+      expect(readFileSync(file, 'utf8')).toBe(exportScript(toolEnv(sandboxTmp)));
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      // Read-only to the commands that run it.
+      expect(s.settings?.sandbox.filesystem.denyWrite).toContain(file);
       // No root here holds the checkout (the temp dir's is left out): no warning.
       expect(s.warnings).toEqual([]);
     } finally {
@@ -631,6 +670,11 @@ describe.runIf(linux)('sessionSandbox', () => {
       expect(s.env.CLAUDE_CODE_TMPDIR).toBe(s.tmpDir);
       expect(s.warnings[0]).toMatch(/^HOME .* too long/);
       expect(s.settings).toBeDefined();
+      // The caches go in the sandbox's temp dir wherever it is: here in the temp root (#399).
+      expect(s.env.CLAUDE_ENV_FILE).toBe(join(s.tmpDir ?? '', TOOL_ENV_FILE));
+      expect(readFileSync(s.env.CLAUDE_ENV_FILE ?? '', 'utf8')).toContain(
+        `export XDG_RUNTIME_DIR='${s.tmpDir}/claude-`,
+      );
       const none = sessionSandbox({
         bash: true,
         cwd,
@@ -663,13 +707,19 @@ describe.runIf(linux)('sessionSandbox', () => {
     });
     try {
       expect(s.sandboxTmpDir).toMatch(new RegExp(`^${home}/\\.tacet-c-\\w{6}$`));
-      expect(s.env).toEqual({ TMPDIR: s.tmpDir, CLAUDE_CODE_TMPDIR: s.sandboxTmpDir });
+      const file = join(s.sandboxTmpDir ?? '', TOOL_ENV_FILE);
+      expect(s.env).toEqual({
+        TMPDIR: s.tmpDir,
+        CLAUDE_CODE_TMPDIR: s.sandboxTmpDir,
+        CLAUDE_ENV_FILE: file,
+      });
       expect(s.warnings).toEqual([
         `this session's sandboxed commands can still make new entries in ${root}, and in the dirs there on the way to HOME, and may rename those dirs: it holds HOME, so only its other entries are denied (#398)`,
       ]);
       // HOME's root, but for HOME and the checkout; the temp root, which holds no path the
       // session's commands write, whole.
-      expect(s.settings?.sandbox.filesystem.denyWrite).toEqual([join(root, 'x'), tmp]);
+      // And the toolchain caches' env file (#399).
+      expect(s.settings?.sandbox.filesystem.denyWrite).toEqual([join(root, 'x'), tmp, file]);
     } finally {
       for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
       rmSync(tmp, { recursive: true, force: true });
@@ -718,6 +768,52 @@ describe.runIf(linux)('sessionSandbox', () => {
         for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("leaves a caller's CLAUDE_ENV_FILE alone, and says the caches are off (#399)", () => {
+    const s = sessionSandbox({
+      bash: true,
+      cwd,
+      home,
+      env: { CLAUDE_ENV_FILE: join(home, 'mine.sh') },
+      root,
+      roots: away(),
+    });
+    try {
+      expect(s.env.CLAUDE_ENV_FILE).toBeUndefined();
+      expect(readdirSync(s.sandboxTmpDir ?? '')).toEqual([]);
+      expect(s.warnings).toEqual([
+        "this session's sandboxed commands keep no toolchain caches (npm, pnpm, pip) from one command to the next, and pnpm 12.8.2+ can't install: CLAUDE_ENV_FILE is already set, and Tacet gives them their cache dirs through it (#399)",
+      ]);
+    } finally {
+      for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
+    }
+  });
+
+  it("names a cache variable of the caller's that the commands get another value of (#399)", () => {
+    const s = sessionSandbox({
+      bash: true,
+      cwd,
+      home,
+      env: { npm_config_cache: join(home, '.npm'), PIP_CACHE_DIR: '/x' },
+      root,
+      roots: away(),
+    });
+    try {
+      expect(s.warnings).toEqual(
+        ['npm_config_cache', 'PIP_CACHE_DIR'].map(
+          (n) =>
+            `this session's sandboxed commands get ${n} set to a cache dir of the session's own, not the one in its environment, which the narrowing hides or makes read-only (#399)`,
+        ),
+      );
+      expect(readFileSync(s.env.CLAUDE_ENV_FILE ?? '', 'utf8')).toMatch(
+        /^export npm_config_cache='.*\/claude-\d+\/tool-caches\/npm'$/m,
+      );
+    } finally {
+      for (const d of [s.tmpDir, s.sandboxTmpDir]) if (d) releaseClaudeTmpdir(d);
+    }
+    // Released with the dir.
+    expect(existsSync(s.env.CLAUDE_ENV_FILE ?? '')).toBe(false);
   });
 
   it('releases both dirs when it fails after making them', () => {
